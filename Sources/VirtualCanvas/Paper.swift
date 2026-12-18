@@ -53,11 +53,14 @@ private final class Line {
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
     @Published private(set) var hasInk = false
+    @Published private(set) var viewport = Viewport()
     private var lines = [Line]()
     private var undoStack = [[Line]]()
     private var redoStack = [[Line]]()
     private var active: Source?
+    var mouseDown: Bool { active == .mouse }
     private var cursor: Point?
+    private var hand: Point?
     weak var view: PaperView?
 
     private func historyChanged() {
@@ -92,6 +95,25 @@ private final class Line {
         lines = []
         historyChanged()
     }
+    private var inkBounds: CGRect {
+        lines.reduce(CGRect.null) { $0.union($1.bounds) }
+    }
+
+    func navigate(to next: Viewport) {
+        guard next != viewport, next.scale.isFinite, next.scale > 0,
+              next.offset.x.isFinite, next.offset.y.isFinite else { return }
+        active = nil
+        cursor = nil
+        viewport = next
+        refresh()
+    }
+
+    func zoom(by factor: Double, at point: Point = Viewport.center) {
+        navigate(to: viewport.zoomed(by: factor, at: point))
+    }
+
+    func fit() { navigate(to: .fitting(inkBounds)) }
+
     func refresh() { view?.needsDisplay = true }
     private func refresh(near point: CGPoint, through other: CGPoint? = nil) {
         guard let view else { return }
@@ -105,22 +127,33 @@ private final class Line {
     func plot(_ point: Point, from source: Source) {
         guard (point / Motion.paper).onPage else { lift(source); return }
         if active == .mouse && source == .camera { return }
+        let world = viewport.world(point)
         if active != source {
             mark()
             let ink = erasing ? NSColor.white.cgColor : NSColor(Color(hex: Self.colors[color])).cgColor
-            lines.append(Line(point.cg, color: ink, size: erasing ? max(18, width * 3) : width))
+            let size = erasing ? max(18, width * 3) : width
+            lines.append(Line(world.cg, color: ink, size: size / viewport.scale))
             active = source
             historyChanged()
         } else if let line = lines.last {
             // Redraw the changed curve and both ends, including the previous midpoint.
-            refresh(near: line.path.currentPoint, through: line.end)
-            refresh(near: line.end, through: point.cg)
-            line.extend(point.cg)
+            let mid = line.path.currentPoint
+            let end = viewport.screen(Point(line.end.x, line.end.y)).cg
+            refresh(near: viewport.screen(Point(mid.x, mid.y)).cg, through: end)
+            refresh(near: end, through: point.cg)
+            line.extend(world.cg)
         }
     }
     func lift(_ source: Source) {
         if active == source { active = nil; refresh() }
     }
+    func showHand(_ point: Point?) {
+        guard hand != point else { return }
+        if let hand { refresh(near: hand.cg) }
+        hand = point
+        if let hand { refresh(near: hand.cg) }
+    }
+
     func hover(_ point: Point?) {
         guard cursor != point else { return }
         if let cursor { refresh(near: cursor.cg) }
@@ -130,29 +163,44 @@ private final class Line {
 
     func paint(_ ctx: CGContext, preview: Bool) {
         ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 625))
+        ctx.fill(Viewport.page)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
+        // Keep the original PNG framing for single-page drawings. Include
+        // all ink in a larger drawing, even when the user is looking elsewhere.
+        let transform: Viewport
+        if preview {
+            transform = viewport
+        } else {
+            let bounds = inkBounds
+            transform = Viewport.page.contains(bounds) ? Viewport() : .fitting(bounds, maximum: 1)
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: transform.offset.x, y: transform.offset.y)
+        ctx.scaleBy(x: transform.scale, y: transform.scale)
         let clip = ctx.boundingBoxOfClipPath
         for line in lines where line.bounds.intersects(clip) { line.paint(ctx) }
-        guard preview else { return }
-        if grid {
-            ctx.setFillColor(CGColor(gray: 0.4, alpha: 0.23))
-            for j in 0..<25 {
-                for i in 0..<40 {
-                    let dot = CGRect(x: CGFloat(25*i+12), y: CGFloat(25*j+12), width: 1.5, height: 1.5)
-                    if clip.intersects(dot) { ctx.fillEllipse(in: dot) }
-                }
-            }
-        }
-        guard let cursor else { return }
-        if active == .camera, let line = lines.last {
+        if preview, let cursor, active == .camera, let line = lines.last {
             ctx.setStrokeColor(line.color)
             ctx.setLineWidth(line.size)
             ctx.move(to: line.end)
-            ctx.addLine(to: cursor.cg)
+            ctx.addLine(to: transform.world(cursor).cg)
             ctx.strokePath()
         }
+        ctx.restoreGState()
+        guard preview else { return }
+        if grid { paintGrid(ctx) }
+        if let hand {
+            let color = NSColor(Color.iris)
+            let ring = CGRect(x: hand.x - 11, y: hand.y - 11, width: 22, height: 22)
+            ctx.setFillColor(color.withAlphaComponent(0.15).cgColor)
+            ctx.fillEllipse(in: ring)
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(2)
+            ctx.strokeEllipse(in: ring)
+            return
+        }
+        guard let cursor else { return }
         let r = erasing ? max(9, width * 1.5) : max(5, width/2 + 3)
         let bounds = CGRect(x: cursor.x-r, y: cursor.y-r, width: 2*r, height: 2*r)
         ctx.setLineWidth(3)
@@ -161,6 +209,22 @@ private final class Line {
         ctx.setLineWidth(1.5)
         ctx.setStrokeColor(NSColor(Color(hex: "ED542D")).cgColor)
         ctx.strokeEllipse(in: bounds)
+    }
+
+    private func paintGrid(_ ctx: CGContext) {
+        // Subdivide as we zoom in. Only enumerate dots in the dirty rect.
+        let step = 25 * viewport.scale / exp2(round(log2(viewport.scale)))
+        let origin = viewport.screen(Point(12, 12))
+        let clip = ctx.boundingBoxOfClipPath.intersection(Viewport.page).insetBy(dx: -2, dy: -2)
+        guard !clip.isEmpty else { return }
+        let left = clip.minX + (origin.x - clip.minX).truncatingRemainder(dividingBy: step)
+        let top = clip.minY + (origin.y - clip.minY).truncatingRemainder(dividingBy: step)
+        ctx.setFillColor(CGColor(gray: 0.4, alpha: 0.23))
+        for y in stride(from: top, through: clip.maxY, by: step) {
+            for x in stride(from: left, through: clip.maxX, by: step) {
+                ctx.fillEllipse(in: CGRect(x: x, y: y, width: 1.5, height: 1.5))
+            }
+        }
     }
 
     func png() -> Data? {
@@ -196,6 +260,15 @@ final class PaperView: NSView {
         paper.paint(ctx, preview: true)
     }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    override func scrollWheel(with event: NSEvent) {
+        let units = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+        let delta = Point(event.scrollingDeltaX, event.scrollingDeltaY) * units
+        paper.navigate(to: paper.viewport.panned(by: delta * Motion.paper / Point(bounds.width, bounds.height)))
+    }
+    override func magnify(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        paper.zoom(by: 1 + event.magnification, at: Point(p.x/bounds.width, p.y/bounds.height) * Motion.paper)
+    }
     override func mouseDown(with event: NSEvent) { mouseDragged(with: event) }
     override func mouseDragged(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)

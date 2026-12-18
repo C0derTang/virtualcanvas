@@ -37,6 +37,16 @@ import PenCore
     @Published private(set) var waitingToRecord = false
     @Published var tracking = false
     @Published var pressed = false
+    @Published var gesturesEnabled = true {
+        didSet {
+            camera.setGestures(gesturesEnabled)
+            endNavigation()
+        }
+    }
+    @Published private(set) var gesture: HandNavigation.Mode?
+    private var navigation = HandNavigation()
+    private var lastGesture = -Double.infinity
+    private var lastInk = -Double.infinity
     @Published var fps = 0
     @Published var processing = 0.0
     @Published var frameAge: Double?
@@ -54,6 +64,7 @@ import PenCore
     func setActive(_ active: Bool) {
         activeWindow = active
         if !active {
+            endNavigation()
             resetTracking()
             paper.lift(.mouse)
         }
@@ -61,6 +72,8 @@ import PenCore
 
     func stop() {
         generation += 1
+        endNavigation()
+        lastInk = -.infinity
         automatic = false
         waitingToRecord = false
         recording.end(camera)
@@ -153,6 +166,7 @@ import PenCore
             guard let self, self.generation == id else { return }
             switch event {
             case let .frame(frame): self.receive(frame)
+            case let .hands(poses, received): self.receiveHands(poses, received: received)
             case let .preview(image, point, detail):
                 self.preview = image
                 if self.waitingToRecord {
@@ -176,6 +190,7 @@ import PenCore
     func checkStream() {
         guard running else { return }
         let gap = CACurrentMediaTime() - lastReceived
+        if gap > 0.14 && gesture != nil { endNavigation() }
         if gap > 0.14 && tracking { resetTracking() }
         if gap > 6 { failed("No frames received. Check the camera connection and retry.") }
     }
@@ -343,8 +358,41 @@ import PenCore
     func checkContact() {
         guard stage == .live else { return }
         camera.setDetailedPreview(true)
+        endNavigation()
         resetTracking()
         stage = .verify
+    }
+
+    private func endNavigation() {
+        navigation = HandNavigation()
+        lastGesture = -.infinity
+        if gesture != nil {
+            gesture = nil
+            paper.showHand(nil)
+        }
+    }
+
+    func receiveHands(_ poses: [HandPose], received: Double) {
+        guard activeWindow, stage == .live, gesturesEnabled,
+              CACurrentMediaTime() - received < 0.12 else { return }
+        // A hand gripping the pen cannot take over a stroke, even if the
+        // asynchronous pose estimate arrives just after the pen lifts.
+        guard !pressed, received - lastInk > 0.10, !paper.mouseDown else {
+            endNavigation()
+            return
+        }
+        let next = navigation.update(poses, at: received, map: map, view: paper.viewport)
+        guard let mode = navigation.mode else {
+            if gesture != nil, received - lastGesture > 0.10 { endNavigation() }
+            return
+        }
+        lastGesture = received
+        if gesture != mode {
+            resetTracking()
+            gesture = mode
+        }
+        paper.navigate(to: next)
+        paper.showHand(navigation.pointer)
     }
 
     private func resetTracking() {
@@ -382,6 +430,10 @@ import PenCore
             totalTime = 0
             count = 0
         }
+        if gesture != nil {
+            if frame.received - lastGesture < 0.14 { return }
+            endNavigation()
+        }
         guard activeWindow, CACurrentMediaTime() - frame.received < 0.09,
               let reading = frame.reading, let mapped = map.project(reading.position) else {
             resetTracking()
@@ -391,6 +443,10 @@ import PenCore
         let wasDown = pressed && reading.continuous
         let down = reading.isTouching(previouslyDown: pressed, threshold: threshold)
         if !down || !wasDown { paper.lift(.camera) }
+        if down {
+            lastInk = frame.received
+            navigation = HandNavigation()
+        }
         if down != pressed { pressed = down }
         if !tracking { tracking = true }
         if stage == .verify {

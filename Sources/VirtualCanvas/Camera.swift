@@ -64,6 +64,7 @@ struct ShadowDetail {
 
 enum CameraEvent {
     case frame(CameraFrame)
+    case hands([HandPose], received: Double)
     case preview(CGImage, Point?, ShadowDetail?)
     case error(String)
 }
@@ -74,6 +75,8 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
     private let session = AVCaptureSession()
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let tracker = Tracker()
+    private let hands = HandDetector()
+    private var gesturesEnabled = true
     private var profile: PenProfile?
     private var livePen: LivePen?
     private var showDetail = true
@@ -178,6 +181,10 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
             tracker.reset()
             freeze = false
         }
+    }
+
+    func setGestures(_ enabled: Bool) {
+        queue.async { self.gesturesEnabled = enabled }
     }
 
     func setDetailedPreview(_ enabled: Bool) {
@@ -335,6 +342,11 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         emit(.frame(CameraFrame(time: time,
                                 received: start, reading: reading, elapsed: elapsed,
                                 hostTime: hostTime, snapshot: snapshot, live: live)))
+        if gesturesEnabled, !showDetail, let deliver {
+            // Capture this session's delivery closure. Results arriving after
+            // a camera restart are discarded by the session generation check.
+            hands.submit(buffer) { poses in deliver(.hands(poses, received: start)) }
+        }
         let interval = showDetail ? 1.0/24 : 1.0/8
         if start - lastPreview >= interval {
             lastPreview = start

@@ -12,6 +12,16 @@ The live tracker finds the leading edge of the tip and checks for a continuous s
 
 Fast lifts between frames can join letters. Busy backgrounds, ink on the paper, an obscured tip or a soft shadow can cause stray or missing strokes. Use **Stop camera** to change cameras. **Manual setup** lets you choose a writing area and tune the contact threshold.
 
+## Move around the infinite canvas
+
+Lift the pen and keep your hand inside the Desk View outline. **Hand gestures** is on by default. Recognition runs locally on a separate worker and skips frames while busy.
+
+- **Pan** by pointing with your index finger, with your thumb tucked in and the other fingers curled. Move in the direction you want the canvas to follow.
+- **Zoom** by extending your thumb as well. Spread your thumb and index finger to zoom in or pinch to zoom out. The purple ring marks the starting midpoint that stays fixed during zoom.
+- Relax your hand to release. You can repeat the gesture from a new position to travel farther.
+
+The trackpad also works with the camera off. Scroll to pan and pinch to zoom at the pointer. The minus and plus controls zoom around the center. Click the percentage (⌘0) to return to the origin at 100%, or **Fit** (⌘1) to see all ink. Navigation leaves the undo history alone. The pen and eraser widths are measured on screen, so zoom in to add fine detail.
+
 ## Record a clip
 
 Choose **Pen Recorder** from the idle canvas or launch with `--recorder`. Choose your camera and microphone. Desk View is selected when available. Use **Preview** to check framing or go straight to **Record clip**. Allow camera and microphone access if prompted. Recording begins when the timer appears.
@@ -26,7 +36,7 @@ For a useful sample, start with two quiet seconds. Alternate a few seconds of wr
 2. **Rest, then lift.** Click **Start countdown**. Rest the tip on the desk for the first three seconds. When the prompt changes, lift about 5 mm above the same spot for three seconds. Keep your grip steady. After both photos are captured, use the magnifier to click the tip once in the first photo. If automatic matching fails, click the raised tip in the second photo. **Correct the first point** lets you retry on the same photos. **Retake lift only** keeps your first click and gives you three seconds to raise the pen a little higher.
 3. **Test a few taps.** The label should switch between **Touching** and **Pen up**. The inset marks the nib edge in blue and the shadow edge in orange. A visible gap or missing shadow keeps the pen up. Increase the threshold for stray marks or lower it for missed taps. Click **Start drawing** when ready. You can revisit **Check contact** without clearing the drawing.
 
-You can also drag with a mouse or trackpad. **⌘Z** and **⇧⌘Z** undo and redo. **⌘S** exports a 2000 × 1250 PNG without the cursor or grid. Export before closing. Drawings only live in memory.
+You can also drag with a mouse or trackpad. **⌘Z** and **⇧⌘Z** undo and redo. **⌘S** exports a 2000 × 1250 PNG without the cursor or grid. It includes offscreen ink and keeps the original framing when all ink fits on the initial page. Export before closing. Drawings only live in memory.
 
 ### How the camera-only tracker works
 

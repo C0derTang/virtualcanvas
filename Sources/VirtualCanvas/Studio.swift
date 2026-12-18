@@ -75,8 +75,8 @@ struct Studio: View {
                 Calibration(session: session)
             } else {
                 HStack(spacing: 0) {
-                    Workspace(paper: session.paper, status: session.stage == .live ?
-                        (session.pressed ? "Lift the pen to finish the stroke" : "Touch the desk to draw") : "Drag to draw with your mouse or trackpad")
+                    Workspace(paper: session.paper, live: session.stage == .live,
+                              pressed: session.pressed, gesture: session.gesture)
                     Divider()
                     Sidebar(session: session, recording: session.recording, showRecorder: showRecorder)
                 }
@@ -125,7 +125,16 @@ private struct HistoryBar: View {
 
 private struct Workspace: View {
     @ObservedObject var paper: Paper
-    let status: String
+    let live: Bool
+    let pressed: Bool
+    let gesture: HandNavigation.Mode?
+
+    private var status: String {
+        if gesture == .pan { return "Panning with index finger" }
+        if gesture == .zoom { return "Pinch or spread to zoom" }
+        if !live { return "Drag to draw · Scroll to pan · Pinch to zoom" }
+        return pressed ? "Lift the pen to finish the stroke" : "Touch the desk to draw"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,14 +169,31 @@ private struct Workspace: View {
                 .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
                 .accessibilityLabel("Drawing canvas")
             HStack {
-                Label(status, systemImage: status.contains("Drag") ? "cursorarrow" : "pencil.tip")
+                Label(status, systemImage: gesture != nil ? "hand.point.up.left" : (live ? "pencil.tip" : "cursorarrow"))
+                    .foregroundStyle(gesture != nil ? Color.iris : .muted)
+                Spacer()
+                HStack(spacing: 2) {
+                    Tool(icon: "minus", title: "Zoom out") { paper.zoom(by: 0.8) }
+                        .keyboardShortcut("-")
+                    Button { paper.navigate(to: Viewport()) } label: {
+                        Text(paper.viewport.scale, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit().frame(minWidth: 48)
+                    }.buttonStyle(.plain).help("Return to the origin at 100% (⌘0)").keyboardShortcut("0")
+                    Tool(icon: "plus", title: "Zoom in") { paper.zoom(by: 1.25) }
+                        .keyboardShortcut("=")
+                    Divider().frame(height: 16).padding(.horizontal, 5)
+                    Button { paper.fit() } label: {
+                        Label("Fit", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }.buttonStyle(.plain).help("Fit all ink in view (⌘1)").keyboardShortcut("1")
+                        .padding(.trailing, 9)
+                }.background(.white, in: RoundedRectangle(cornerRadius: 9))
                 Spacer()
                 Button {
                     paper.grid.toggle()
                 } label: {
                     Label(paper.grid ? "Hide grid" : "Show grid", systemImage: "circle.grid.3x3")
                 }.buttonStyle(.plain)
-            }.font(.system(size: 12, weight: .medium)).foregroundStyle(Color.muted).padding(.top, 16)
+            }.font(.system(size: 12, weight: .medium)).foregroundStyle(Color.muted).padding(.top, 10)
             Spacer(minLength: 16)
         }.padding(.horizontal, 32).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -197,9 +223,15 @@ private struct Sidebar: View {
                     CameraImage(image: preview, corners: session.corners, tip: session.tip)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
-                Label(session.tracking ? (session.pressed ? "Drawing" : "Hovering") : "Looking for pen",
-                      systemImage: session.tracking ? "checkmark.circle.fill" : "scope")
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(session.tracking ? Color(hex: "00775E") : .muted)
+                if let gesture = session.gesture {
+                    Label(gesture == .pan ? "Panning" : "Zooming",
+                          systemImage: gesture == .pan ? "hand.point.up.left" : "plus.magnifyingglass")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.iris)
+                } else {
+                    Label(session.tracking ? (session.pressed ? "Drawing" : "Hovering") : "Looking for pen",
+                          systemImage: session.tracking ? "checkmark.circle.fill" : "scope")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(session.tracking ? Color(hex: "00775E") : .muted)
+                }
                 if session.automatic {
                     metric("Tip shadow", "\(Int(100*session.shade))%")
                     Text("Write inside the outline. Lift the tip clear of its shadow between strokes.").guide()
@@ -207,6 +239,12 @@ private struct Sidebar: View {
                         .frame(maxWidth: .infinity)
                 } else {
                     Text("Ink starts when the nib touches down. Lift it between strokes.").guide()
+                }
+                Divider()
+                Toggle("Hand gestures", isOn: $session.gesturesEnabled)
+                    .toggleStyle(.switch).controlSize(.small).fontWeight(.medium)
+                if session.gesturesEnabled {
+                    Text("Lift the pen. Point with just your index finger to pan. Pinch or spread your thumb and index finger to zoom. Relax your hand to stop.").guide()
                 }
                 Divider()
                 HStack {
