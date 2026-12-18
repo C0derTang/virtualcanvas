@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>VirtualCanvas</string>
+    <key>CFBundleIdentifier</key><string>local.virtualcanvas.studio</string>
+    <key>CFBundleName</key><string>VirtualCanvas</string>
+    <key>CFBundleDisplayName</key><string>VirtualCanvas</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key><string>Track your pen on this Mac and save desk video only when you choose Record.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Include microphone audio when you choose to record a clip.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+</dict>
+</plist>
