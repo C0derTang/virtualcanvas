@@ -6,7 +6,6 @@ struct ClipRecorder: View {
     @ObservedObject var session: Session
     @ObservedObject var recording: Recording
     let showCanvas: () -> Void
-    @State private var microphones: [AVCaptureDevice] = []
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     private var busy: Bool { session.waitingToRecord || recording.busy }
@@ -14,10 +13,7 @@ struct ClipRecorder: View {
     private func refresh() {
         session.stop()
         session.refreshCameras()
-        microphones = Camera.microphones()
-        if !microphones.contains(where: { $0.uniqueID == recording.microphoneID }) {
-            recording.microphoneID = ""
-        }
+        recording.refreshMicrophones()
     }
 
     var body: some View {
@@ -73,10 +69,7 @@ struct ClipRecorder: View {
                     if session.selection.isEmpty { Text("Choose a camera").tag("") }
                     ForEach(session.choices) { Text($0.name).tag($0.id) }
                 }
-                Picker("Mic", selection: $recording.microphoneID) {
-                    Text("System default").tag("")
-                    ForEach(microphones, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
-                }
+                MicrophonePicker(recording: recording)
                 Tool(icon: "arrow.clockwise", title: "Refresh cameras and microphones", action: refresh)
             }.disabled(busy).padding(.horizontal, 24).padding(.vertical, 10)
             Divider()

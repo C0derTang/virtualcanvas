@@ -7,6 +7,36 @@ import QuartzCore
 final class NavigationTests: XCTestCase {
     private let map = DeskMap(DeskMap.standard)!
 
+    func testRepeatedCameraSpreadsKeepMovingAndPinchesRetraceThem() {
+        let anchor = Point(312, 166)
+        let original = Viewport(offset: Point(60, -120))
+        let fixed = original.world(anchor)
+        var view = original
+        for _ in 0..<20 {
+            let previous = view.scale
+            view = view.pinched(by: 1.5, at: anchor)
+            XCTAssertGreaterThan(view.scale, previous)
+            XCTAssertLessThan(view.scale, Viewport.maximumScale)
+            XCTAssertEqual((view.screen(fixed) - anchor).length, 0, accuracy: 1e-7)
+        }
+        for _ in 0..<20 { view = view.pinched(by: 1 / 1.5, at: anchor) }
+        XCTAssertEqual(view.scale, original.scale, accuracy: 1e-8)
+        XCTAssertEqual((view.offset - original.offset).length, 0, accuracy: 1e-7)
+    }
+
+    func testPinchResponseIsIndependentOfFrameCount() {
+        let anchor = Point(430, 370)
+        for scale in [0.2, 0.4, 1, 1.8, 6] {
+            let view = Viewport(scale: scale)
+            let single = view.pinched(by: 1.5, at: anchor)
+            let split = view.pinched(by: 1.2, at: anchor).pinched(by: 1.25, at: anchor)
+            XCTAssertEqual(single.scale, split.scale, accuracy: 1e-8)
+            XCTAssertEqual((single.offset - split.offset).length, 0, accuracy: 1e-7)
+            XCTAssertEqual(single.pinched(by: 1 / 1.5, at: anchor).scale, scale, accuracy: 1e-8)
+            XCTAssertEqual(view.zoomed(by: 1.5, at: anchor).scale, scale * 1.5)
+        }
+    }
+
     func testViewportRoundTripAndZoomBounds() {
         let anchor = Point(170,290)
         let view = Viewport().panned(by: Point(-3400,8000))
@@ -58,7 +88,8 @@ final class NavigationTests: XCTestCase {
         let panned = view
         step(1.09,0.46,thumb:0.32)
         XCTAssertEqual(view, panned)
-        let anchor = try XCTUnwrap(map.project(Point(0.39,0.5))) * Motion.paper
+        let desk = try XCTUnwrap(map.project(Point(0.39,0.5)))
+        let anchor = Point(desk.x * 1100 - 100, desk.y * 625)
         let world = view.world(anchor)
         step(1.12,0.5,thumb:0.25)
         XCTAssertEqual(nav.mode, .zoom)
@@ -75,6 +106,70 @@ final class NavigationTests: XCTestCase {
         step(1.66,0.72)
         XCTAssertNil(nav.mode)
         XCTAssertEqual(view, zoomed)
+    }
+
+    @MainActor func testRaisedPointerStopsPanAndGripChangesDoNotLeaveDots() {
+        let session = Session()
+        session.stage = .live
+        let now = CACurrentMediaTime()
+        func move(_ x: Double, _ t: Double, touching: Bool) {
+            session.receiveHands([HandPose(index: Point(x,0.5), outline: true, touching: touching)],
+                                 received: now+t)
+        }
+        func pen(_ t: Double, starting: Bool) {
+            let reading = Reading(position: Point(0.5,0.5), continuous: true, contact: 1, gap: nil)
+            let live = LiveReading(reading: reading, initialPoints: starting ? [Point(0.48,0.5)] : [], shade: 0.4)
+            session.receive(CameraFrame(time: t, received: now+t, reading: reading, elapsed: 0,
+                                        hostTime: nil, snapshot: nil, live: live))
+        }
+        move(0.4, 0, touching: true)
+        move(0.45, 0.03, touching: true)
+        XCTAssertEqual(session.gesture, .pan)
+        let view = session.paper.viewport
+        move(0.48, 0.06, touching: false)
+        XCTAssertNil(session.gesture)
+        move(0.55, 0.09, touching: false)
+        pen(0.12, starting: true)
+        pen(0.33, starting: true)
+        XCTAssertFalse(session.paper.hasInk)
+        XCTAssertEqual(session.paper.viewport, view)
+        move(0.40, 0.36, touching: false)
+        pen(0.58, starting: true)
+        pen(0.61, starting: false)
+        XCTAssertTrue(session.paper.hasInk)
+        XCTAssertTrue(session.pressed)
+    }
+
+    @MainActor func testCarriedPencilCannotTriggerFillDuringPointerDropout() {
+        let session = Session()
+        session.stage = .live
+        session.paper.tool = .fill
+        let now = CACurrentMediaTime()
+        func pointer(_ x: Double, _ time: Double) {
+            session.receiveHands([HandPose(index: Point(x, 0.66), outline: true)], received: now + time)
+        }
+        func tip(_ time: Double, down: Bool) {
+            let reading = Reading(position: Point(0.51, 0.55), continuous: true, contact: down ? 1 : 0, gap: nil)
+            let live = LiveReading(reading: reading, initialPoints: [], shade: down ? 0.31 : 0)
+            session.receive(CameraFrame(time: time, received: now + time, reading: reading, elapsed: 0,
+                                        hostTime: nil, snapshot: nil, live: live))
+        }
+        pointer(0.53, 0)
+        pointer(0.50, 0.033)
+        XCTAssertEqual(session.gesture, .pan)
+        session.receiveHands([], received: now + 0.15)
+        tip(0.33, down: true)
+        tip(0.36, down: true)
+        tip(0.39, down: true)
+        XCTAssertFalse(session.pressed)
+        XCTAssertFalse(session.paper.canUndo)
+        pointer(0.47, 0.41)
+        pointer(0.50, 0.44)
+        XCTAssertEqual(session.gesture, .pan)
+        tip(0.48, down: false)
+        tip(0.81, down: true)
+        XCTAssertTrue(session.paper.hasInk)
+        XCTAssertEqual(session.paper.tool, .fill)
     }
 
     @MainActor func testSessionKeepsInkAndHandsSeparate() {

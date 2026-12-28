@@ -5,8 +5,11 @@ import Foundation
 struct AutomaticTip {
     let position: Point
     let shade: Double
+    let surfaceShadow: Bool
     let kind: UInt8
     let bandDistance: Int?
+    var band: Point?
+    var sideShade = 0.0
     private static let yellow: UInt8 = 5
     private static let eraser: UInt8 = 6
     var isEraser: Bool { kind == Self.eraser }
@@ -33,7 +36,10 @@ struct AutomaticTip {
         let w = frame.width, h = frame.height
         guard w >= 160, h >= 120 else { return nil }
         if let cap = Eraser.find(in: frame, previousDistance: bandDistance, near: previous?.position),
-           let tip = measure(frame, Double(cap.x), cap.y, eraser, cap.bandDistance) { return tip }
+           var tip = measure(frame, Double(cap.x), cap.y, eraser, cap.bandDistance) {
+            tip.band = Point(Double(cap.bandX), Double(cap.y + cap.bandDistance)) / frame.size
+            return tip
+        }
         let step = max(1, w/480)
         let pad = max(8, w/20)
         let center = previous.map { $0.position * frame.size } ?? frame.size/2
@@ -115,11 +121,33 @@ struct AutomaticTip {
         return measure(f, Double(total)/Double(count), ty, kind)
     }
 
+    // The red edge of a fingertip can sit off-center on a tilted hand.
+    // Look across its full width, including darker skin in the shadow,
+    // while preserving the higher pigment contrast of a red barrel.
+    private static func resemblesFinger(_ f: Frame, x: Int, y: Int) -> Bool {
+        let step = max(1, f.width / 320)
+        guard x >= 14 * step, x + 14 * step < f.width, y + 20 * step < f.height else { return false }
+        var broadRows = 0, pigment = 0
+        for depth in stride(from: 8, through: 20, by: 3) {
+            let row = f.bytes + (y + depth * step) * f.stride
+            var count = 0
+            for dx in -14...14 {
+                let p = row + (x + dx * step) * 4
+                let r = Int(p[2]), g = Int(p[1]), b = Int(p[0])
+                if r-g > 115, r-b > 105 { pigment += 1 }
+                if r-g > 22, r-b > 20, 3*(r-g) > 5*(g-b), 2*r < 7*g { count += 1 }
+            }
+            if count >= 15 { broadRows += 1 }
+        }
+        return broadRows >= 4 && pigment < 15
+    }
+
     private static func measure(_ f: Frame, _ x: Double, _ ty: Int, _ kind: UInt8,
                                 _ bandDistance: Int? = nil) -> AutomaticTip? {
         let tx = Int(x)
         let radius = max(6, f.width/32)
         guard tx > radius, tx+radius < f.width, ty > radius, ty+radius < f.height else { return nil }
+        if kind == 1 && resemblesFinger(f, x: tx, y: ty) { return nil }
         let unit = max(1, f.width/480)
         // Compare the surface immediately beyond the apex with exposed desk
         // on either side. A bright strip between tip and shadow breaks contact.
@@ -170,7 +198,40 @@ struct AutomaticTip {
                 }
             }
         }
-        return AutomaticTip(position: Point(x+0.5,Double(ty)+0.5)/f.size,
-                            shade: contrast, kind: kind, bandDistance: bandDistance)
+        let surfaceShadow = kind != eraser || hasEraserShadow(f, tx, ty, unit: unit, desk: desk)
+        var tip = AutomaticTip(position: Point(x+0.5,Double(ty)+0.5)/f.size,
+                               shade: contrast, surfaceShadow: surfaceShadow, kind: kind, bandDistance: bandDistance)
+        // Sample the desk beyond the rim. A narrow dark streak through
+        // the cap can survive a lift even as the broad shadow recedes.
+        if kind == eraser, 11 * unit <= radius {
+            for sign in [-1, 1] {
+                var total = 0.0
+                for i in 7...11 {
+                    for j in -1...1 { total += f.gray(tx+sign*i*unit, ty+j*unit) }
+                }
+                tip.sideShade = max(tip.sideShade, 1 - total / (15 * desk))
+            }
+        }
+        return tip
+    }
+
+    // During a sweep the saturated rim can lag behind the blurred rubber.
+    // Require shadow on the surface beyond the cap, or a short neutral
+    // shadow directly above it. Neither test changes the tracked position.
+    private static func hasEraserShadow(_ f: Frame, _ x: Int, _ y: Int, unit: Int, desk: Double) -> Bool {
+        guard 12 * unit <= f.width / 32 else { return true }
+        let near = f.bytes + (y - 2*unit)*f.stride + x*4
+        if abs(Int(near[2]) - Int(near[1])) < 10, f.gray(x, y - 2*unit) < desk * 0.82 { return true }
+        for sign in [-1, 1] {
+            for (dx, dy) in [(11,0), (10,5), (8,8), (5,10), (0,11)] {
+                let cx = x + sign*dx*unit, cy = y - dy*unit
+                var total = 0.0
+                for i in -1...1 {
+                    for j in -1...1 { total += f.gray(cx+i*unit, cy+j*unit) }
+                }
+                if total < 9 * desk * 0.84 { return true }
+            }
+        }
+        return false
     }
 }

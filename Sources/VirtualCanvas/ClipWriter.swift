@@ -14,8 +14,70 @@ enum ClipError: LocalizedError {
     }
 }
 
-/// Called only from the capture queue. Both outputs use the same session clock.
-/// Use the original timestamps so a dropped video frame never shifts the sound.
+/// Attaching a microphone can switch capture to the host clock while
+/// video frames from the old clock are still queued. Keep the original
+/// intervals on each clock, including gaps caused by dropped frames.
+struct ClipTimeline {
+    let start: CMTime
+    let firstArrival: CMTime
+    private var alternateOffset: CMTime?
+
+    init(start: CMTime, firstArrival: CMTime) {
+        self.start = start
+        self.firstArrival = firstArrival
+    }
+
+    mutating func align(_ pts: CMTime, received: CMTime) -> CMTime {
+        let expected = start + (received - firstArrival)
+        if abs((pts - expected).seconds) < 1 { return pts }
+        if let offset = alternateOffset, abs((pts + offset - expected).seconds) < 1 {
+            return pts + offset
+        }
+        // Prefer the host clock itself over callback timing. If the new
+        // clock has another origin, anchor it once at the transition.
+        let offset = abs((pts - received).seconds) < 1 ? start - firstArrival : expected - pts
+        alternateOffset = offset
+        return pts + offset
+    }
+}
+
+/// Measure the 48 kHz mono Int16 PCM accepted by the writer. A muted
+/// device can deliver perfectly timed buffers filled entirely with zeros.
+struct MicrophoneSignal {
+    private var samples: [Int16] = []
+    private var peak: UInt16 = 0
+    private var trailingZeros = 0
+    private(set) var hasSound = false
+    var silent: Bool { trailingZeros >= 48_000 }
+
+    mutating func observe(_ buffer: CMSampleBuffer) {
+        guard let block = CMSampleBufferGetDataBuffer(buffer) else { return }
+        let count = CMSampleBufferGetNumSamples(buffer)
+        guard count > 0 else { return }
+        if samples.count < count { samples = Array(repeating: 0, count: count) }
+        let status = samples.withUnsafeMutableBytes {
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Int16>.size,
+                                       destination: $0.baseAddress!)
+        }
+        guard status == noErr else { return }
+        var maximum: UInt16 = 0
+        for sample in samples.prefix(count) { maximum = max(maximum, sample.magnitude) }
+        peak = max(peak, maximum)
+        if maximum == 0 {
+            trailingZeros += count
+        } else {
+            hasSound = true
+            trailingZeros = 0
+        }
+    }
+
+    mutating func takePeakLevel() -> Float {
+        defer { peak = 0 }
+        return peak == 0 ? -80 : max(-80, 20 * log10(Float(peak) / 32768))
+    }
+}
+
+/// Called only from the capture queue.
 final class ClipWriter {
     static var audioSettings: [String: Any] {
         [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
@@ -28,9 +90,13 @@ final class ClipWriter {
     private let writer: AVAssetWriter
     private let audio: AVAssetWriterInput
     private var video: AVAssetWriterInput?
-    private var start: CMTime?
+    private var timeline: ClipTimeline?
+    private var videoArrival: CMTime?
+    private var audioArrival: CMTime?
     private var lastVideo: CMTime?
     private var lastAudio: CMTime?
+    private(set) var signal = MicrophoneSignal()
+    func takePeakLevel() -> Float { signal.takePeakLevel() }
     var ready: Bool { lastVideo != nil && lastAudio != nil }
 
     static func directory() throws -> URL {
@@ -58,10 +124,11 @@ final class ClipWriter {
         writer.add(audio)
     }
 
-    func append(_ sample: CMSampleBuffer, isAudio: Bool) throws {
-        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-        guard pts.isNumeric, CMSampleBufferDataIsReady(sample) else { return }
-        if start == nil {
+    func append(_ sample: CMSampleBuffer, isAudio: Bool,
+                received: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) throws {
+        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sample)
+        guard sourcePTS.isNumeric, CMSampleBufferDataIsReady(sample) else { return }
+        if timeline == nil {
             guard !isAudio, let image = CMSampleBufferGetImageBuffer(sample) else { return }
             let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
                 AVVideoCodecKey: AVVideoCodecType.h264,
@@ -77,19 +144,46 @@ final class ClipWriter {
             guard writer.canAdd(input) else { throw ClipError.cannotEncode }
             writer.add(input)
             guard writer.startWriting() else { throw writer.error ?? ClipError.cannotEncode }
-            writer.startSession(atSourceTime: pts)
+            writer.startSession(atSourceTime: sourcePTS)
             video = input
-            start = pts
+            timeline = ClipTimeline(start: sourcePTS, firstArrival: received)
         }
-        guard let start, let video, pts >= start else { return }
+        guard let video, let pts = timeline?.align(sourcePTS, received: received),
+              let timeline, pts >= timeline.start else { return }
+        // Check real elapsed time between deliveries, never the difference
+        // between a microphone timestamp and a camera timestamp.
+        let other = isAudio ? videoArrival : audioArrival
+        if (received - (other ?? timeline.firstArrival)).seconds > 3 { throw ClipError.interrupted }
         guard writer.status == .writing else { throw writer.error ?? ClipError.cannotEncode }
         if let previous = isAudio ? lastAudio : lastVideo, pts <= previous { return }
         let input = isAudio ? audio : video
         guard input.isReadyForMoreMediaData else { return }
-        guard input.append(sample) else { throw writer.error ?? ClipError.cannotEncode }
-        if isAudio { lastAudio = pts } else { lastVideo = pts }
-        let other = (isAudio ? lastVideo : lastAudio) ?? start
-        if (pts - other).seconds > 3 { throw ClipError.interrupted }
+        let buffer = pts == sourcePTS ? sample : try retime(sample, to: pts)
+        guard input.append(buffer) else { throw writer.error ?? ClipError.cannotEncode }
+        if isAudio {
+            signal.observe(buffer)
+            lastAudio = pts
+            audioArrival = received
+        } else {
+            lastVideo = pts
+            videoArrival = received
+        }
+    }
+
+    // Raw BGRA frames and constant-rate PCM each have a single timing entry.
+    // Copy just the timing metadata so the pen tracker sees the original frame.
+    private func retime(_ sample: CMSampleBuffer, to pts: CMTime) throws -> CMSampleBuffer {
+        var info = CMSampleTimingInfo()
+        guard CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &info) == noErr else {
+            throw ClipError.cannotEncode
+        }
+        if info.decodeTimeStamp.isNumeric { info.decodeTimeStamp = info.decodeTimeStamp + (pts - info.presentationTimeStamp) }
+        info.presentationTimeStamp = pts
+        var copy: CMSampleBuffer?
+        guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample,
+                sampleTimingEntryCount: 1, sampleTimingArray: &info, sampleBufferOut: &copy) == noErr,
+              let copy else { throw ClipError.cannotEncode }
+        return copy
     }
 
     func finish(_ completion: @escaping (Result<URL, Error>) -> Void) {
@@ -109,8 +203,8 @@ final class ClipWriter {
 }
 
 enum ClipEvent {
-    case started
-    case level(Float)
+    case started(microphone: String)
+    case level(Float, silent: Bool)
     case saving
     case warning(String)
     case finished(Result<URL, Error>)

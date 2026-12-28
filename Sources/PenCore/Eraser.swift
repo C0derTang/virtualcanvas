@@ -4,6 +4,7 @@ struct Eraser {
     let x: Int
     let y: Int
     let bandDistance: Int
+    let bandX: Int
 
     static func find(in f: Frame, previousDistance: Int?, near previous: Point?) -> Eraser? {
         if let cap = search(f, previousDistance: previousDistance, near: nil) { return cap }
@@ -50,7 +51,9 @@ struct Eraser {
             }
             let area = index*step*step
             guard area >= minArea, area <= f.width*f.width/500 else { continue }
-            if let cap = locate(in: f, bandX: sx*step/index, bandY: sy*step/index, previousDistance: previousDistance) {
+            let fullBand = area >= f.width*f.width/6000
+            if let cap = locate(in: f, bandX: sx*step/index, bandY: sy*step/index,
+                                previousDistance: previousDistance, fullBand: fullBand, locked: locked) {
                 if let previous, (Point(Double(cap.x), Double(cap.y))/f.size - previous).length > 0.10 { continue }
                 return cap
             }
@@ -58,19 +61,25 @@ struct Eraser {
         return nil
     }
 
-    static func locate(in f: Frame, bandX: Int, bandY: Int, previousDistance: Int?) -> Eraser? {
+    static func locate(in f: Frame, bandX: Int, bandY: Int, previousDistance: Int?,
+                       fullBand: Bool = false, locked: Bool = false) -> Eraser? {
         let span = f.width/16, step = max(1,f.width/480)
         let left = max(0,bandX-span), right = min(f.width-1,bandX+span)
-        var paint = 0
+        var paint = 0, highlights = 0
         for row in stride(from: bandY+span/4, through: min(f.height-1,bandY+span*2), by: step) {
             for col in stride(from: left, through: right, by: step) {
                 let p = f.bytes + (row*f.stride+col*4)
                 let b = Int(p[0]), g = Int(p[1]), r = Int(p[2])
                 if AutomaticTip.isYellow(r,g,b) { paint += 1 }
+                // The metal sleeve can remain exposed above a close grip.
+                if row <= bandY + span*3/4, abs(col-bandX) < span/2,
+                   r > 230, g > 220, b > 180 { highlights += 1 }
             }
             if paint >= 12 { break }
         }
-        guard paint >= 12 else { return nil }
+        // An image cropped through the sleeve cannot confirm a hidden shaft.
+        let sleeve = fullBand && bandY + span*3/4 < f.height && (locked || highlights >= 5)
+        guard paint >= 12 || sleeve else { return nil }
 
         // Perspective changes the apparent distance from the band to the
         // tip. Measure the leading edge of the actual rubber in this frame.
@@ -108,7 +117,16 @@ struct Eraser {
         let minimum = max(3,span*span/150)
         let rim = strong.count >= minimum ? strong : (pale.count >= minimum ? pale : faint)
         guard rim.count >= minimum, rim.count < span*span/3 else { return nil }
-        return rim.leadingEdge(bandY: bandY, depth: max(2,2*step))
+        guard let cap = rim.leadingEdge(bandX: bandX, bandY: bandY, depth: max(2,2*step)) else { return nil }
+        if paint < 12 {
+            // With no shaft visible, require a clear rubber rim. A local
+            // match can bridge loss of the reflection if the spacing holds.
+            guard strong.count >= 3*minimum, cap.bandDistance >= span/2 else { return nil }
+            if locked {
+                guard let previousDistance, abs(cap.bandDistance - previousDistance) <= span/4 else { return nil }
+            }
+        }
+        return cap
     }
 
     private struct Row {
@@ -131,7 +149,7 @@ struct Eraser {
             count += row.count
         }
 
-        func leadingEdge(bandY: Int, depth: Int) -> Eraser? {
+        func leadingEdge(bandX: Int, bandY: Int, depth: Int) -> Eraser? {
             // Ignore isolated specks, then average a thin strip at the edge.
             var seen = 0
             for (index,row) in rows.enumerated() {
@@ -143,7 +161,7 @@ struct Eraser {
                     sum += part.sum
                     samples += part.count
                 }
-                return Eraser(x: sum/samples, y: row.y, bandDistance: bandY-row.y)
+                return Eraser(x: sum/samples, y: row.y, bandDistance: bandY-row.y, bandX: bandX)
             }
             return nil
         }

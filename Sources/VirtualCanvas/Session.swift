@@ -37,19 +37,26 @@ import PenCore
     @Published private(set) var waitingToRecord = false
     @Published var tracking = false
     @Published var pressed = false
+    @Published private(set) var palette: PaletteItem?
+    private var strip = ToolStrip()
     @Published var gesturesEnabled = true {
         didSet {
             camera.setGestures(gesturesEnabled)
-            endNavigation()
+            resetNavigation()
+            pendingEntry = nil
         }
     }
     @Published private(set) var gesture: HandNavigation.Mode?
     private var navigation = HandNavigation()
     private var lastGesture = -Double.infinity
+    private var lastPointer = -Double.infinity
+    private var carriedContact = -Double.infinity
+    private var pendingEntry: (time: Double, points: [Point])?
     private var lastInk = -Double.infinity
     @Published var fps = 0
     @Published var processing = 0.0
     @Published var frameAge: Double?
+    @Published var smoothing = Motion.defaultSmoothing
     @Published var lead = 16.0
     private var generation = 0
     private var map = DeskMap(DeskMap.standard)!
@@ -64,7 +71,7 @@ import PenCore
     func setActive(_ active: Bool) {
         activeWindow = active
         if !active {
-            endNavigation()
+            resetNavigation()
             resetTracking()
             paper.lift(.mouse)
         }
@@ -72,7 +79,7 @@ import PenCore
 
     func stop() {
         generation += 1
-        endNavigation()
+        resetNavigation()
         lastInk = -.infinity
         automatic = false
         waitingToRecord = false
@@ -358,14 +365,20 @@ import PenCore
     func checkContact() {
         guard stage == .live else { return }
         camera.setDetailedPreview(true)
-        endNavigation()
+        resetNavigation()
         resetTracking()
         stage = .verify
     }
 
+    private func resetNavigation() {
+        endNavigation()
+        lastPointer = -.infinity
+        lastGesture = -.infinity
+        carriedContact = -.infinity
+    }
+
     private func endNavigation() {
         navigation = HandNavigation()
-        lastGesture = -.infinity
         if gesture != nil {
             gesture = nil
             paper.showHand(nil)
@@ -381,7 +394,23 @@ import PenCore
             endNavigation()
             return
         }
-        let next = navigation.update(poses, at: received, map: map, view: paper.viewport)
+        // A raised pointer releases the canvas immediately. Keep the
+        // pencil in that grip from drawing during short tracking gaps.
+        let visible = poses.filter { pose in
+            // The new outer writing margin can contain just the cropped
+            // side of a grip. A gesture needs room to see the finger.
+            if pose.outline && gesture == nil && !(0.08...0.92).contains(pose.index.x) { return false }
+            return map.project(pose.index) != nil
+        }
+        if !visible.isEmpty {
+            lastPointer = received
+            if visible.allSatisfy({ !$0.touching }) {
+                endNavigation()
+                resetTracking()
+                return
+            }
+        }
+        let next = navigation.update(visible, at: received, map: map, view: paper.viewport)
         guard let mode = navigation.mode else {
             if gesture != nil, received - lastGesture > 0.10 { endNavigation() }
             return
@@ -396,6 +425,9 @@ import PenCore
     }
 
     private func resetTracking() {
+        strip = ToolStrip()
+        if palette != nil { palette = nil }
+        pendingEntry = nil
         motion = Motion()
         if tracking { tracking = false }
         if pressed { pressed = false }
@@ -430,10 +462,28 @@ import PenCore
             totalTime = 0
             count = 0
         }
-        if gesture != nil {
-            if frame.received - lastGesture < 0.14 { return }
-            endNavigation()
+        let sincePointer = frame.received - lastPointer
+        if gesture != nil, frame.received - lastGesture >= 0.14 { endNavigation() }
+        // Only automatic tracking can switch from the finger to another
+        // object in the grip. Manual tracking already has a locked tip.
+        if gesturesEnabled, let live = frame.live {
+            // A cropped fingertip can vanish briefly during a pan. Release
+            // the viewport immediately, but don't turn an already attached
+            // pencil in the same grip into a new tap when the timeout ends.
+            let navigating = sincePointer < 0.14 ||
+                (sincePointer < 0.32 && frame.received - lastGesture < 0.32)
+            let continuing = live.reading.continuous && live.initialPoints.isEmpty &&
+                frame.received - carriedContact < 0.095
+            if live.reading.contact > 0 && (navigating || continuing) {
+                carriedContact = frame.received
+                return
+            }
+            carriedContact = -.infinity
+            if navigating { return }
+        } else {
+            carriedContact = -.infinity
         }
+        if gesture != nil { return }
         guard activeWindow, CACurrentMediaTime() - frame.received < 0.09,
               let reading = frame.reading, let mapped = map.project(reading.position) else {
             resetTracking()
@@ -442,32 +492,66 @@ import PenCore
         // Separate thresholds keep small shadow fluctuations from toggling ink.
         let wasDown = pressed && reading.continuous
         let down = reading.isTouching(previouslyDown: pressed, threshold: threshold)
+        let entry = pendingEntry
+        pendingEntry = nil
+        // During a grip change the eraser can briefly cross the finger's
+        // shadow. Confirm only fast entries just after navigation and
+        // restore their leading points if the next frame continues them.
+        if down, !wasDown, gesturesEnabled, sincePointer < 0.32,
+           let live = frame.live, !live.initialPoints.isEmpty {
+            pendingEntry = (frame.time, live.initialPoints + [reading.position])
+            return
+        }
         if !down || !wasDown { paper.lift(.camera) }
         if down {
             lastInk = frame.received
             navigation = HandNavigation()
         }
+        let touchdown = down && !pressed
         if down != pressed { pressed = down }
         if !tracking { tracking = true }
         if stage == .verify {
             contactLevel = reading.contact
             return
         }
+        var initial = [Point]()
         if let live = frame.live {
             shade = live.shade
             if down && !wasDown {
-                for initial in live.initialPoints {
-                    if let point = map.project(initial) {
-                        paper.plot(point * Motion.paper, from: .camera)
-                    } else {
-                        paper.lift(.camera)
-                    }
+                if let entry, reading.continuous, frame.time > entry.time, frame.time-entry.time < 0.095 {
+                    initial = entry.points
                 }
+                initial += live.initialPoints
             }
         }
-        motion.push(mapped, time: frame.time, continuous: reading.continuous && (!down || wasDown),
-                    lead: lead / 1000)
+        // A confirmed tap can arrive with its original contact one frame
+        // earlier. Route the entire contact by that first measured point.
+        let first = initial.first.flatMap(map.project)
+        if !down || touchdown {
+            let target = paper.mouseDown ? nil : ToolStrip.item(at: first ?? mapped)
+            if palette != target { palette = target }
+            if touchdown, let target { paper.select(target) }
+        }
+        let grazing = strip.grazesEdge(mapped, time: frame.time, down: down, first: first)
+        guard palette == nil, !grazing, let canvas = ToolStrip.canvas(mapped) else {
+            paper.lift(.camera)
+            paper.hover(nil)
+            motion = Motion()
+            return
+        }
+        for point in initial {
+            if let projected = map.project(point).flatMap(ToolStrip.canvas) {
+                paper.plot(projected * Motion.paper, from: .camera)
+            } else {
+                paper.lift(.camera)
+            }
+        }
+        // Use the second landmark only for drawing. The measured rim
+        // still determines contact, tool selection and gesture exclusion.
+        let band = down ? frame.live?.band.flatMap(map.project).flatMap(ToolStrip.canvas) : nil
+        motion.push(canvas, time: frame.time, continuous: reading.continuous && (!down || wasDown),
+                    lead: lead / 1000, smoothing: smoothing, band: band, shade: shade)
         paper.hover(motion.preview)
-        if down, let p = motion.ink { paper.plot(p, from: .camera) }
+        if down, let p = motion.ink { paper.plot(p, from: .camera, refined: motion.refined) }
     }
 }

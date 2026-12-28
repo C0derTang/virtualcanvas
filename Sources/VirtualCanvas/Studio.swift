@@ -76,7 +76,7 @@ struct Studio: View {
             } else {
                 HStack(spacing: 0) {
                     Workspace(paper: session.paper, live: session.stage == .live,
-                              pressed: session.pressed, gesture: session.gesture)
+                              pressed: session.pressed, gesture: session.gesture, palette: session.palette)
                     Divider()
                     Sidebar(session: session, recording: session.recording, showRecorder: showRecorder)
                 }
@@ -123,15 +123,96 @@ private struct HistoryBar: View {
     }
 }
 
+private struct ToolRail: View {
+    @ObservedObject var paper: Paper
+    let focus: PaletteItem?
+
+    var body: some View {
+        GeometryReader { geo in
+            let row = geo.size.height / Double(PaletteItem.items.count)
+            VStack(spacing: 0) {
+                ForEach(PaletteItem.items.indices, id: \.self) { index in
+                    let item = PaletteItem.items[index]
+                    let focused = focus == item
+                    Button { paper.select(item) } label: {
+                        Group {
+                            switch item {
+                            case let .tool(tool):
+                                let selected = tool == paper.tool
+                                Image(systemName: tool.icon)
+                                    .font(.system(size: min(20, row * 0.44), weight: .medium))
+                                    .foregroundStyle(selected ? Color.white : Color.graphite)
+                                    .frame(width: row * 0.83, height: row * 0.83)
+                                    .background(selected ? Color.iris : .clear, in: RoundedRectangle(cornerRadius: 9))
+                            case let .color(i):
+                                let ink = Color(hex: PaletteItem.colors[i].hex)
+                                Circle().fill(ink).frame(width: row * 0.49, height: row * 0.49)
+                                    .padding(3)
+                                    .overlay(Circle().stroke(paper.color == i ? ink : .clear, lineWidth: 1.8))
+                            }
+                        }
+                        .frame(width: geo.size.width, height: row)
+                        .background(focused ? Color.iris.opacity(0.12) : .clear)
+                        .overlay(alignment: .leading) {
+                            if focused { Rectangle().fill(Color.iris).frame(width: 4) }
+                        }
+                        .overlay(alignment: .top) {
+                            if item == .color(0) { Divider().padding(.horizontal, 9) }
+                        }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(item.title).accessibilityLabel(item.title)
+                }
+            }
+            .background(Color(hex: "FAFAFC"))
+            .overlay(alignment: .trailing) { Rectangle().fill(Color.rule).frame(width: 1) }
+        }
+    }
+}
+
+private struct StrokeControls: View {
+    @ObservedObject var paper: Paper
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(paper.tool.rawValue, systemImage: paper.tool.icon).fontWeight(.semibold)
+                .frame(minWidth: 66, alignment: .leading)
+            Divider().frame(height: 18)
+            if paper.tool == .fill {
+                Text("Fill connected area").foregroundStyle(Color.muted)
+            } else {
+                let diameter = min(16, paper.strokeWidth)
+                Circle().fill(paper.tool == .eraser ? Color.muted : Color(hex: PaletteItem.colors[paper.color].hex))
+                    .frame(width: diameter, height: diameter).frame(width: 16)
+                Slider(value: $paper.strokeWidth, in: paper.tool == .pen ? 1...16 : 3...48, step: 1)
+                    .frame(width: 112).controlSize(.small).accessibilityLabel("Stroke width")
+                Text("\(Int(paper.strokeWidth)) pt").monospacedDigit().frame(width: 36)
+            }
+        }
+        .font(.system(size: 13)).padding(.horizontal, 14).frame(height: 42)
+        .background(.white, in: RoundedRectangle(cornerRadius: 12))
+        .shadow(color: .black.opacity(0.05), radius: 5, y: 2)
+    }
+}
+
 private struct Workspace: View {
     @ObservedObject var paper: Paper
     let live: Bool
     let pressed: Bool
     let gesture: HandNavigation.Mode?
+    let palette: PaletteItem?
 
     private var status: String {
         if gesture == .pan { return "Panning with index finger" }
-        if gesture == .zoom { return "Pinch or spread to zoom" }
+        if gesture == .zoom {
+            if paper.viewport.scale >= Viewport.maximumScale { return "Maximum zoom · Pinch to zoom out" }
+            if paper.viewport.scale <= Viewport.minimumScale { return "Minimum zoom · Spread to zoom in" }
+            return "Pinch or spread to zoom"
+        }
+        if let palette {
+            return pressed ? "\(palette.title) selected" : "Tap to select \(palette.title)"
+        }
+        if paper.tool == .fill { return live ? "Tap an area to fill it" : "Click an area to fill it" }
+        if paper.matchesFill { return "Ink matches fill · Pick another color" }
         if !live { return "Drag to draw · Scroll to pan · Pinch to zoom" }
         return pressed ? "Lift the pen to finish the stroke" : "Touch the desk to draw"
     }
@@ -139,35 +220,21 @@ private struct Workspace: View {
     var body: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 16)
-            HStack(spacing: 6) {
-                Tool(icon: "pencil.tip", title: "Pen", selected: !paper.erasing) { paper.erasing = false }
-                Tool(icon: "eraser", title: "Eraser", selected: paper.erasing) { paper.erasing = true }
-                Divider().frame(height: 22).padding(.horizontal, 7)
-                ForEach(Paper.colors.indices, id: \.self) { i in
-                    let ink = Color(hex: Paper.colors[i])
-                    Button {
-                        paper.color = i
-                        paper.erasing = false
-                    } label: {
-                        Circle().fill(ink).frame(width: 19, height: 19)
-                            .padding(3).overlay(Circle().stroke(paper.color == i && !paper.erasing ? ink : .clear, lineWidth: 1.5))
-                    }.buttonStyle(.plain).accessibilityLabel(["Black", "Blue", "Teal", "Orange", "Purple"][i])
+            StrokeControls(paper: paper).padding(.bottom, 16)
+            Color.white
+                .aspectRatio(ToolStrip.aspectRatio, contentMode: .fit)
+                .overlay {
+                    GeometryReader { geo in
+                        HStack(spacing: 0) {
+                            ToolRail(paper: paper, focus: palette)
+                                .frame(width: geo.size.width * ToolStrip.fraction)
+                            DrawingArea(paper: paper)
+                                .accessibilityLabel("Drawing canvas")
+                        }
+                    }
                 }
-                Divider().frame(height: 22).padding(.horizontal, 7)
-                Circle().frame(width: paper.width, height: paper.width).frame(width: 16)
-                Slider(value: $paper.width, in: 1...16, step: 1).frame(width: 82)
-                    .controlSize(.small).accessibilityLabel("Stroke width")
-                Text("\(Int(paper.width)) pt").font(.system(size: 12).monospacedDigit()).frame(width: 36)
-            }
-            .padding(9).background(.white, in: RoundedRectangle(cornerRadius: 15))
-            .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
-            .padding(.bottom, 24)
-            DrawingArea(paper: paper)
-                .aspectRatio(1.6, contentMode: .fit)
-                .background(.white)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
                 .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
-                .accessibilityLabel("Drawing canvas")
             HStack {
                 Label(status, systemImage: gesture != nil ? "hand.point.up.left" : (live ? "pencil.tip" : "cursorarrow"))
                     .foregroundStyle(gesture != nil ? Color.iris : .muted)
@@ -220,7 +287,7 @@ private struct Sidebar: View {
             }
             if session.stage == .live {
                 if let preview = session.preview {
-                    CameraImage(image: preview, corners: session.corners, tip: session.tip)
+                    CameraImage(image: preview, corners: session.corners, tip: session.tip, showTools: true)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 if let gesture = session.gesture {
@@ -228,10 +295,13 @@ private struct Sidebar: View {
                           systemImage: gesture == .pan ? "hand.point.up.left" : "plus.magnifyingglass")
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.iris)
                 } else {
-                    Label(session.tracking ? (session.pressed ? "Drawing" : "Hovering") : "Looking for pen",
+                    Label(session.tracking ? (session.pressed ? (session.palette == nil ? "Drawing" : "Selected") : "Hovering") : "Looking for pen",
                           systemImage: session.tracking ? "checkmark.circle.fill" : "scope")
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(session.tracking ? Color(hex: "00775E") : .muted)
                 }
+                Label("Tap the purple strip to pick a tool or color. Lift the pen, then draw to the right.",
+                      systemImage: "sidebar.left")
+                    .font(.system(size: 13)).foregroundStyle(Color.iris).fixedSize(horizontal: false, vertical: true)
                 if session.automatic {
                     metric("Tip shadow", "\(Int(100*session.shade))%")
                     Text("Write inside the outline. Lift the tip clear of its shadow between strokes.").guide()
@@ -244,7 +314,7 @@ private struct Sidebar: View {
                 Toggle("Hand gestures", isOn: $session.gesturesEnabled)
                     .toggleStyle(.switch).controlSize(.small).fontWeight(.medium)
                 if session.gesturesEnabled {
-                    Text("Lift the pen. Point with just your index finger to pan. Pinch or spread your thumb and index finger to zoom. Relax your hand to stop.").guide()
+                    Text("Slide your index fingertip on the desk to pan. Keep it down and pinch or spread with your thumb to zoom. Lift your finger to stop. Side lighting helps the camera see contact.").guide()
                 }
                 Divider()
                 HStack {
@@ -257,12 +327,20 @@ private struct Sidebar: View {
                 }
                 Divider()
                 HStack {
+                    Text("Smoothing").fontWeight(.medium)
+                    Spacer()
+                    Text(session.smoothing, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit().foregroundStyle(Color.muted)
+                }
+                Slider(value: $session.smoothing, in: 0...1, step: 0.05).accessibilityLabel("Smoothing")
+                Text("Raise for steadier lines and curves. Lower for fine details.").guide()
+                HStack {
                     Text("Preview lead").fontWeight(.medium)
                     Spacer()
                     Text("\(Int(session.lead)) ms").monospacedDigit().foregroundStyle(Color.muted)
                 }
                 Slider(value: $session.lead, in: 0...30, step: 1).accessibilityLabel("Preview lead")
-                Text("Predicts the cursor’s next position. Saved ink uses measured points.").guide()
+                Text("Predicts the cursor’s next position without changing saved ink.").guide()
                 Spacer(minLength: 4)
                 if !session.automatic {
                     HStack {

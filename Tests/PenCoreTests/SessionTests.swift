@@ -113,8 +113,10 @@ final class SessionTests: XCTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
         XCTAssertEqual(bitmap.pixelsWide, 2000)
         XCTAssertEqual(bitmap.pixelsHigh, 1250)
-        func red(_ x: Int) throws -> CGFloat {
-            try XCTUnwrap(bitmap.colorAt(x: x, y: 471)?.usingColorSpace(.deviceRGB)).redComponent
+        func red(_ deskX: Int) throws -> CGFloat {
+            // Fixture positions span the whole desk. The PNG only includes the drawing area.
+            let x = (Double(deskX) - 2000 * ToolStrip.fraction) / (1 - ToolStrip.fraction)
+            return try XCTUnwrap(bitmap.colorAt(x: Int(x.rounded()), y: 471)?.usingColorSpace(.deviceRGB)).redComponent
         }
         XCTAssertLessThan(try red(620), 0.4)
         XCTAssertGreaterThan(try red(820), 0.95, "Lifting must break the stroke")

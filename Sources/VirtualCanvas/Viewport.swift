@@ -4,6 +4,8 @@ import PenCore
 /// Ink stays in world coordinates. Input and the cursor use a fixed-size
 /// viewport, irrespective of the window size or how far the user has panned.
 struct Viewport: Equatable {
+    static let maximumScale = 32.0
+    static let minimumScale = 1 / maximumScale
     static let center = Motion.paper / 2
     static let page = CGRect(x: 0, y: 0, width: Motion.paper.x, height: Motion.paper.y)
     let scale: Double
@@ -24,8 +26,25 @@ struct Viewport: Equatable {
     func zoomed(by factor: Double, at anchor: Point) -> Self {
         guard factor.isFinite, factor > 0 else { return self }
         // Fit can take a very large drawing below the normal zoom range.
-        let next = max(min(1/32.0, scale), min(32, scale * factor))
+        let next = max(min(Self.minimumScale, scale), min(Self.maximumScale, scale * factor))
+        guard next != scale else { return self }
         return Self(scale: next, offset: anchor - world(anchor) * next)
+    }
+
+    /// Use proportional pinch motion near 100%. Beyond 2×, add the
+    /// same amount of magnification per spread instead of compounding it.
+    /// Mirror this below 50%. Applying the inverse motion retraces the
+    /// same curve even when a gesture crosses one of the boundaries.
+    func pinched(by factor: Double, at anchor: Point) -> Self {
+        guard factor.isFinite, factor > 0, factor != 1 else { return self }
+        let boundary = log(2.0)
+        let magnitude = max(scale, 1 / scale)
+        let distance = magnitude <= 2 ? log(magnitude) : boundary + (magnitude / 2 - 1)
+        let target = (scale < 1 ? -distance : distance) + log(factor)
+        let magnification = abs(target) <= boundary
+            ? exp(abs(target)) : 2 * (1 + abs(target) - boundary)
+        let next = target < 0 ? 1 / magnification : magnification
+        return zoomed(by: next / scale, at: anchor)
     }
 
     static func fitting(_ bounds: CGRect, maximum: Double = 4) -> Self {

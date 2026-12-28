@@ -5,6 +5,7 @@ struct CameraImage: View {
     let image: CGImage
     let corners: [Point]
     let tip: Point?
+    var showTools = false
     var select: ((Point) -> Void)?
     var magnify = false
     var move: ((Int, Point) -> Void)?
@@ -19,6 +20,17 @@ struct CameraImage: View {
                     let size = Point(geo.size.width, geo.size.height)
                     ZStack(alignment: .topLeading) {
                         Color.clear
+                        if showTools, let map = DeskMap(corners),
+                           let top = map.cameraPoint(Point(ToolStrip.fraction, 0)),
+                           let bottom = map.cameraPoint(Point(ToolStrip.fraction, 1)) {
+                            Path { path in
+                                path.addLines([corners[0], top, bottom, corners[3]].map { ($0 * size).cg })
+                                path.closeSubpath()
+                            }.fill(Color.iris.opacity(0.4))
+                            Path { path in
+                                path.addLines([(top * size).cg, (bottom * size).cg])
+                            }.stroke(.white, lineWidth: 1.5)
+                        }
                         Path { path in
                             path.addLines(corners.map { ($0 * size).cg })
                             if corners.count == 4 { path.closeSubpath() }

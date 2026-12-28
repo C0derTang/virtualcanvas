@@ -6,25 +6,35 @@ Open `dist/VirtualCanvas.app` or build and launch it with `make run` on macOS 14
 
 Rest the pen on a light, plain surface inside the outline in the preview. Hold the pen so its tip points toward the top of the camera image and the barrel is visible below it. Write normally and lift between strokes. Use a side light that casts a visible shadow beyond the tip. A dark or strongly colored pen or cap is easiest to track. No tape, key presses, reference photos or corner clicks are needed.
 
-For a yellow wood pencil, leave some of the painted shaft visible above your grip. The tracker follows the shaft to the sharpened point and checks for a faint shadow on either side. If you flip the pencil, it looks for a blue band on the metal sleeve and measures the red rubber edge above it. The tracker checks the shadow beside that edge and follows the distance between the band and the rubber as the pencil tilts. Keep the sleeve and a little yellow paint visible. Both ends draw ink. A flip breaks the stroke.
+For a yellow wood pencil, leave some of the painted shaft visible above your grip. The tracker follows the shaft to the sharpened point and checks for a faint shadow on either side. If you flip the pencil, it looks for a blue band on the metal sleeve and measures the red rubber edge above it. The tracker compares the shadow beside the rubber with recent touches to catch quick lifts between letters. It also follows the distance between the band and the rubber as the pencil tilts. Keep the sleeve and a little yellow paint visible. Both ends draw ink. A flip breaks the stroke. The automatic outline reaches farther to the right for long lines of writing. Start hand gestures away from the outer edges so the camera can see the full finger.
 
 The live tracker finds the leading edge of the tip and checks for a continuous shadow against the surrounding desk. A tracked tip lowered in place can start drawing on the first contact frame. A newly acquired or fast-moving tip needs a second frame to confirm contact. The first point is then included in the stroke. A visible gap, a jump or loss of the tip breaks the stroke.
 
 Fast lifts between frames can join letters. Busy backgrounds, ink on the paper, an obscured tip or a soft shadow can cause stray or missing strokes. Use **Stop camera** to change cameras. **Manual setup** lets you choose a writing area and tune the contact threshold.
 
+## Switch tools with the pen
+
+Tap a tool or color on the **left edge** of the canvas. In Desk View, the purple strip inside the camera outline corresponds to the icons from top to bottom. Hover to highlight an icon, then tap once to select it. Lift before moving back to the drawing area. The strip works with hand gestures turned off and in manual setup after you start drawing. You can also click the icons with a mouse.
+
+**Pen** makes a uniform line. **Brush** uses a broad, angled nib for thin and thick strokes depending on direction. **Eraser** paints white. Each remembers its own width. Picking a color keeps Brush or Fill active and switches Eraser back to Pen. When Pen or Brush starts on a matching fill, the status bar warns you and a dashed outline shows the active stroke. The guide disappears on lift. Export uses the color you picked.
+
+With **Fill**, tap once to recolor a connected area. Fill stays selected through repeated taps and color changes until you choose another tool. For best results close the outline, even when part of the shape is offscreen. Tapping inside a nearly closed loop drawn with the camera Pen lets Fill bridge a small endpoint gap without changing the stroke. Larger gaps, gaps between strokes and eraser openings still let color through. Filling the open background stops at the edges of the current view. Use **⌘Z** to undo a fill.
+
 ## Move around the infinite canvas
 
-Lift the pen and keep your hand inside the Desk View outline. **Hand gestures** is on by default. Recognition runs locally on a separate worker and skips frames while busy.
+Lift the pen and keep your index fingertip inside the Desk View outline to the right of the purple strip. You can set the pencil aside or keep it in your hand. Point toward the top of the preview. Keep your other fingers curled and visible so the camera can distinguish your index finger from a pen. A plain, light desk helps the app follow your fingertips even if your wrist is out of frame. **Hand gestures** is on by default. Recognition runs locally on a separate worker and skips frames while busy.
 
-- **Pan** by pointing with your index finger, with your thumb tucked in and the other fingers curled. Move in the direction you want the canvas to follow.
-- **Zoom** by extending your thumb as well. Spread your thumb and index finger to zoom in or pinch to zoom out. The purple ring marks the starting midpoint that stays fixed during zoom.
-- Relax your hand to release. You can repeat the gesture from a new position to travel farther.
+- **Pan** by sliding your index fingertip on the desk with your thumb tucked in and the other fingers curled.
+- **Zoom** by keeping your index fingertip on the desk and spreading your thumb away from it or pinching toward it. The purple ring marks the starting midpoint that stays fixed during zoom. Camera zoom becomes more gradual above 200% and below 50% so repeated gestures stay controllable. The status line shows when you reach a limit. To switch back to pan, tuck in your thumb and sweep your index finger.
+- Lift your index finger to release. Reposition your hand in the air before the next drag or pinch. Side lighting helps the camera see the shadow touching your fingertip. A faint or obscured shadow can interrupt a gesture.
 
-The trackpad also works with the camera off. Scroll to pan and pinch to zoom at the pointer. The minus and plus controls zoom around the center. Click the percentage (⌘0) to return to the origin at 100%, or **Fit** (⌘1) to see all ink. Navigation leaves the undo history alone. The pen and eraser widths are measured on screen, so zoom in to add fine detail.
+The trackpad also works with the camera off. Scroll to pan and pinch to zoom at the pointer. The minus and plus controls zoom around the center. Click the percentage (⌘0) to return to the origin at 100%, or **Fit** (⌘1) to see all ink. Navigation leaves the undo history alone. Stroke widths are measured on screen, so zoom in to add fine detail.
 
 ## Record a clip
 
 Choose **Pen Recorder** from the idle canvas or launch with `--recorder`. Choose your camera and microphone. Desk View is selected when available. Use **Preview** to check framing or go straight to **Record clip**. Allow camera and microphone access if prompted. Recording begins when the timer appears.
+
+**Auto** prefers the built-in Mac microphone and falls back to the system input. To choose another mic, use the **Mic** picker or the microphone menu beside **Record with mic** on the drawing canvas. The green bars show the audio going into the saved movie. A second of all-zero samples triggers a warning that clears when sound returns. If it persists, check mute or stop and select a different mic. The video is still saved.
 
 For a useful sample, start with two quiet seconds. Alternate a few seconds of writing with a few seconds of hovering. Include light and heavy strokes. Avoid talking, music and keyboard noise so the sound of the pen stands out.
 
@@ -64,7 +74,13 @@ Append two more coordinates for the raised tip if automatic matching fails. Outp
 
 ## Performance and testing
 
-The capture delegate drops late frames and sends the measured point to the UI before rendering the camera thumbnail. Adaptive smoothing stabilizes small movements. Preview lead extrapolates a short temporary tail that never enters the saved path. Reduce it if the cursor overshoots turns.
+The capture delegate drops late frames and sends the measured point to the UI before rendering the camera thumbnail.
+
+**Smoothing** in the live Desk View sidebar defaults to 70%. It steadies the camera tip and refines the previous point as each new point arrives. Increase it for smoother lines and curves, or reduce it for small details. At 0% the app uses the measured tip positions directly. Tool taps and hand gestures always use the original measurements.
+
+When drawing with the eraser end of a pencil, the tracker uses the blue band as a second reference for the rubber edge. This reduces wobble from highlights and shadows while allowing the shaft to tilt. The first segment can be corrected when both landmarks move together and the shadow deepens on touchdown. An extra speed-sensitive filter steadies slow movement and fades out on fast strokes.
+
+**Preview lead** extrapolates a short temporary tail that never enters the saved path. Reduce it if the cursor overshoots turns.
 
 - **Rate** counts delivered frames per second. A 30 fps source samples every 33.3 ms.
 - **Frame age** reports the median time from the capture timestamp to the main thread over the last second, when available. This includes detection. It excludes screen presentation and may exclude some camera processing.

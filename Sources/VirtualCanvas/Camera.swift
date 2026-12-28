@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import CoreImage
 import QuartzCore
 import PenCore
@@ -197,11 +198,20 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
     static func microphones() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external],
             mediaType: .audio, position: .unspecified).devices
+            .filter { $0.isConnected && !$0.isSuspended }
+    }
+
+    // Keep a desk recording on the Mac even when connecting headphones
+    // changes the system input. An explicit choice always wins.
+    static func automaticMicrophone(in devices: [AVCaptureDevice]) -> AVCaptureDevice? {
+        devices.first { $0.transportType == Int32(kAudioDeviceTransportTypeBuiltIn) }
+            ?? AVCaptureDevice.default(for: .audio)
     }
 
     private func attachMicrophone(_ microphoneID: String) throws {
-        let device = microphoneID.isEmpty ? AVCaptureDevice.default(for: .audio)
-            : Self.microphones().first { $0.uniqueID == microphoneID }
+        let devices = Self.microphones()
+        let device = microphoneID.isEmpty ? Self.automaticMicrophone(in: devices)
+            : devices.first { $0.uniqueID == microphoneID }
         guard let mic = device else { throw ClipError.noMicrophone }
         let input = try AVCaptureDeviceInput(device: mic)
         let output = AVCaptureAudioDataOutput()
@@ -229,7 +239,8 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
             }
             do {
                 let writer = try ClipWriter(url: ClipWriter.destination())
-                if audioOutput == nil { try attachMicrophone(microphoneID) }
+                try attachMicrophone(microphoneID)
+                lastMeter = 0
                 notifyClip = notify
                 clip = writer
             } catch {
@@ -244,6 +255,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         guard let writer = clip, let notify = notifyClip else { return }
         clip = nil
         notifyClip = nil
+        let silent = !writer.signal.hasSound
         notify(.saving)
         session.beginConfiguration()
         if let audioOutput {
@@ -256,7 +268,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         audioOutput = nil
         writer.finish { result in
             notify(.finished(result))
-            if let error, case .success = result { notify(.warning(error.localizedDescription)) }
+            guard case .success = result else { return }
+            if let error { notify(.warning(error.localizedDescription)) }
+            else if silent { notify(.warning("Video saved with silent audio. Check the mic input before recording again.")) }
         }
     }
 
@@ -293,11 +307,12 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
             do {
                 let wasReady = clip.ready
                 try clip.append(sampleBuffer, isAudio: isAudio)
-                if clip.ready && !wasReady { notifyClip?(.started) }
+                if clip.ready && !wasReady {
+                    notifyClip?(.started(microphone: audioInput?.device.localizedName ?? "Microphone"))
+                }
                 if isAudio && start - lastMeter > 0.08 {
                     lastMeter = start
-                    let level = connection.audioChannels.first?.averagePowerLevel ?? -80
-                    notifyClip?(.level(level))
+                    notifyClip?(.level(clip.takePeakLevel(), silent: clip.signal.silent))
                 }
             } catch {
                 queue.async { [weak self] in
@@ -345,7 +360,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         if gesturesEnabled, !showDetail, let deliver {
             // Capture this session's delivery closure. Results arriving after
             // a camera restart are discarded by the session generation check.
-            hands.submit(buffer) { poses in deliver(.hands(poses, received: start)) }
+            hands.submit(buffer, pen: reading?.position, time: start) { poses in
+                deliver(.hands(poses, received: start))
+            }
         }
         let interval = showDetail ? 1.0/24 : 1.0/8
         if start - lastPreview >= interval {

@@ -6,10 +6,16 @@ import PenCore
 struct HandPose {
     let index: Point
     let thumb: Point?
+    let outline: Bool
+    let tucked: Bool
+    var touching: Bool
 
-    init(index: Point, thumb: Point? = nil) {
+    init(index: Point, thumb: Point? = nil, outline: Bool = false, tucked: Bool = false, touching: Bool = true) {
         self.index = index
         self.thumb = thumb
+        self.outline = outline
+        self.tucked = tucked
+        self.touching = touching
     }
 
     typealias Joint = VNHumanHandPoseObservation.JointName
@@ -54,19 +60,34 @@ final class HandDetector {
     private let worker = DispatchQueue(label: "studio.hands", qos: .userInitiated)
     private let available = DispatchSemaphore(value: 1)
     private let request = VNDetectHumanHandPoseRequest()
+    private var fingers = FingerTracker()
 
     init() { request.maximumHandCount = 2 }
 
-    func submit(_ buffer: CVPixelBuffer, completion: @escaping ([HandPose]) -> Void) {
+    func submit(_ buffer: CVPixelBuffer, pen: Point?, time: Double, completion: @escaping ([HandPose]) -> Void) {
         guard available.wait(timeout: .now()) == .success else { return }
         worker.async { [self] in
             defer { available.signal() }
-            let poses = autoreleasepool { detect(buffer) }
+            let poses = autoreleasepool { detect(buffer, pen: pen, time: time) }
             DispatchQueue.main.async { completion(poses) }
         }
     }
 
-    private func detect(_ buffer: CVPixelBuffer) -> [HandPose] {
+    // The camera sends BGRA frames. Never hold the read lock during Vision.
+    private func detect(_ buffer: CVPixelBuffer, pen: Point?, time: Double) -> [HandPose] {
+        func readOutline() -> FingerOutline? {
+            guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let pixels = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+            return FingerOutline(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+                                 stride: CVPixelBufferGetBytesPerRow(buffer),
+                                 pixels: pixels.assumingMemoryBound(to: UInt8.self))
+        }
+        guard let frame = readOutline() else { return [] }
+        if let hand = fingers.track(pen: pen, time: time, outline: { frame }) { return [hand] }
+
+        // Still allow a free hand to navigate without a pen in view.
         let size = Point(Double(CVPixelBufferGetWidth(buffer)), Double(CVPixelBufferGetHeight(buffer)))
         let handler = VNImageRequestHandler(cvPixelBuffer: buffer, options: [:])
         do { try handler.perform([request]) } catch { return [] }
@@ -76,7 +97,9 @@ final class HandDetector {
                 guard point.confidence >= 0.3 else { return nil }
                 return Point(point.location.x, 1 - point.location.y) * size
             }
-            return HandPose.recognize(joints, size: size)
+            guard var hand = HandPose.recognize(joints, size: size) else { return nil }
+            hand.touching = frame.touchesDesk(at: hand.index)
+            return hand
         }
     }
 }
@@ -87,43 +110,144 @@ struct HandNavigation {
         let index: Point
         let thumb: Point?
         let time: Double
-        var mode: Mode { thumb == nil ? .pan : .zoom }
-        var span: Double { max(24, ((thumb ?? index) - index).length) }
+        let outline: Bool
+        var mode: Mode
+        var merged: Bool { outline && thumb == index }
+        var midpoint: Point { (index + (thumb ?? index)) / 2 }
+        static func outlineSpan(_ separation: Double) -> Double { max(140, separation) + 220 }
+        var span: Double {
+            let separation = ((thumb ?? index) - index).length
+            // A contour gives a less precise span than two landmarks.
+            // Soften the gain near a closed pinch to avoid huge jumps.
+            return outline ? Self.outlineSpan(separation) : max(24, separation)
+        }
     }
 
     private var previous: Sample?
+    private var spreadStart: Sample?
+    private var lastSweep = -Double.infinity
+    private var lastPinch: Sample?
+    private var pointOrigin: Point?
     private var anchor = Point.zero
     private var span = 0.0
     private(set) var mode: Mode?
     private(set) var pointer: Point?
 
     mutating func update(_ poses: [HandPose], at time: Double, map: DeskMap, view: Viewport) -> Viewport {
+        func project(_ point: Point) -> Point? {
+            map.project(point).flatMap(ToolStrip.canvas)
+        }
         let samples = poses.compactMap { pose -> Sample? in
-            guard let index = map.project(pose.index) else { return nil }
-            let thumb = pose.thumb.flatMap(map.project)
-            guard pose.thumb == nil || thumb != nil else { return nil }
-            return Sample(index: index * Motion.paper, thumb: thumb.map { $0 * Motion.paper }, time: time)
+            guard pose.touching, let index = project(pose.index) else { return nil }
+            var thumb: Point?
+            if let tip = pose.thumb, let center = project((tip + pose.index) / 2) {
+                // The thumb can reach beyond the drawing outline. Keep the
+                // same gesture if its center is still inside the drawing area.
+                thumb = project(tip) ?? (center * 2 - index)
+            } else if pose.thumb != nil && !pose.tucked {
+                return nil
+            }
+            let zooming = thumb != nil && !pose.tucked
+            return Sample(index: index * Motion.paper, thumb: thumb.map { $0 * Motion.paper },
+                          time: time, outline: pose.outline, mode: zooming ? .zoom : .pan)
         }
         let last = previous
         let target = last?.index ?? Viewport.center
-        guard let sample = samples.min(by: { ($0.index-target).length < ($1.index-target).length }) else {
+        guard var sample = samples.min(by: { ($0.index-target).length < ($1.index-target).length }) else {
+            // A merged fingertip can hide both landmarks for a few frames.
+            if poses.isEmpty, mode == .zoom, let last, time > last.time, time-last.time < 0.11 { return view }
             self = HandNavigation()
             return view
         }
+        // The visible edge of a tucked thumb jumps as the hand rotates
+        // during a swipe. Compare against the start of the short motion
+        // window so that slow drags also count as sideways travel.
+        if mode != .zoom, let thumb = sample.thumb, sample.outline {
+            if let start = spreadStart, let last, time > last.time,
+               time - last.time < 0.14, time - start.time < 0.22 {
+                if max(abs(sample.index.x - start.index.x), abs(sample.index.x - last.index.x)) > 28 {
+                    lastSweep = time
+                    spreadStart = sample
+                } else if time - lastSweep > 0.16 {
+                    // A deep contour can contract abruptly on landing.
+                    // Look for the index moving toward it or two close tips.
+                    let change = sample.span - start.span
+                    let converging = sample.index.y - start.index.y > 14
+                    let closing = change < -52 && (converging || sample.span < Sample.outlineSpan(225))
+                    if change > 52 || closing { sample.mode = .zoom }
+                }
+            } else {
+                spreadStart = sample
+            }
+            // Keep panning through a brief glimpse of the thumb under
+            // the index. A sideways thumb or merged pinch can still take over.
+            let axis = thumb - sample.index
+            if mode == .pan, time - lastSweep <= 0.16, axis.y > 3 * abs(axis.x) {
+                sample.mode = .pan
+            }
+        } else {
+            spreadStart = nil
+        }
         previous = sample
+        // A closed pinch can look like a lone index. Keep the same pivot
+        // through a brief occlusion. Let a sustained point or a sweep
+        // across the pinch axis start panning without waiting for a timer.
+        if mode == .zoom, let pinch = lastPinch, let last,
+           time > last.time, time-last.time < 0.14,
+           time-pinch.time < (pinch.merged ? 0.42 : 0.28),
+           (sample.index-last.index).length < 165, pinch.outline == sample.outline {
+            if sample.mode == .zoom { return zoom(sample, view: view) }
+            if pointOrigin == nil || time-last.time > 0.06 || (last.thumb == nil) != (sample.thumb == nil) {
+                pointOrigin = sample.index
+            }
+            let axis = (pinch.thumb ?? pinch.index) - pinch.index
+            let travel = sample.index - (pointOrigin ?? sample.index)
+            // A closed pair can move vertically as the hand lifts. When
+            // the tips coincide, use the upright outline as the axis.
+            let across = axis.length < 1 ? abs(travel.x)
+                : abs(travel.x * axis.y - travel.y * axis.x) / axis.length
+            if across < (pinch.outline ? 45 : 30) {
+                // A vertical spread can look tucked at full extension.
+                // Follow a continuous spread, but ignore a sudden jump
+                // from the closed tips to the base of the grip.
+                if sample.thumb == nil {
+                    // The thumb can disappear behind the index at the
+                    // end of a pinch. Only count motion toward its last
+                    // visible position, bounded by the closed span.
+                    guard pinch.outline, time-pinch.time < 0.12, let thumb = pinch.thumb,
+                          !pinch.merged, axis.length < 270 else { return view }
+                    let remaining = (thumb - sample.index).length
+                    guard remaining < axis.length else { return view }
+                    return applySpan(min(span, Sample.outlineSpan(remaining)), outline: true, view: view)
+                }
+                guard sample.span < pinch.span * 1.35 else { return view }
+                return zoom(sample, view: view)
+            }
+        }
         // Confirm each new gesture twice. Re-anchor after a hand switch,
         // skipped detections or mode changes so no old delta can leak through.
         guard let last, time > last.time, time - last.time < 0.14,
-              sample.mode == last.mode, (sample.index - last.index).length < 165 else {
+              (sample.mode == .zoom ? last.thumb != nil : last.mode == .pan),
+              sample.outline == last.outline, (sample.index - last.index).length < 165 else {
             mode = nil
+            lastPinch = nil
             pointer = nil
             return view
         }
-        if mode == nil {
-            anchor = last.thumb.map { ($0 + last.index) / 2 } ?? last.index
-            span = last.span
+        if mode != sample.mode {
+            lastPinch = nil
+            let start = spreadStart.flatMap { $0.time < time ? $0 : nil } ?? last
+            anchor = sample.mode == .zoom ? start.midpoint : last.index
+            span = start.span
             mode = sample.mode
             pointer = anchor
+            // At the start of a sideways drag both fingers may be visible.
+            // Keep the original span until separation beats sideways drift.
+            if sample.outline, sample.mode == .zoom,
+               abs(sample.span - span) < abs(sample.index.x - start.index.x) {
+                lastPinch = sample
+                return view
+            }
         }
         switch sample.mode {
         case .pan:
@@ -134,11 +258,22 @@ struct HandNavigation {
             pointer = anchor
             return view.panned(by: movement)
         case .zoom:
-            // Keep the original midpoint fixed, even if the hand drifts.
-            guard abs(sample.span - span) > max(3, span * 0.03) else { return view }
-            let next = span + 0.65 * (sample.span - span)
-            defer { span = next }
-            return view.zoomed(by: next / span, at: anchor)
+            return zoom(sample, view: view)
         }
+    }
+
+    private mutating func zoom(_ sample: Sample, view: Viewport) -> Viewport {
+        if sample.mode == .zoom { pointOrigin = nil }
+        lastPinch = sample
+        return applySpan(sample.span, outline: sample.outline, view: view)
+    }
+
+    private mutating func applySpan(_ measured: Double, outline: Bool, view: Viewport) -> Viewport {
+        // Keep the original midpoint fixed, even if the hand drifts.
+        guard abs(measured - span) > max(3, span * 0.03) else { return view }
+        let weight = outline ? 0.75 : 0.65
+        let next = span + weight * (measured - span)
+        defer { span = next }
+        return view.pinched(by: next / span, at: anchor)
     }
 }
