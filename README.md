@@ -50,3 +50,7 @@ Drawing runs locally on your Mac. The microphone turns on only when you choose t
 - [Drawing tools, gestures, and settings](docs/guide.md)
 - [Recording and replaying clips](docs/guide.md#record-a-clip)
 - [Testing and benchmarks](docs/guide.md#testing-and-benchmarks)
+
+## License
+
+VirtualCanvas is available under the [MIT License](LICENSE).
