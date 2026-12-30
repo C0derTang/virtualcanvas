@@ -116,17 +116,25 @@ final class Line {
 enum Mark {
     case stroke(Line)
     case fill(CGPath, CGColor)
+    case image(CGImage, CGRect)
 
     var bounds: CGRect {
         switch self {
         case let .stroke(line): line.bounds
         case let .fill(path, _): path.boundingBoxOfPath
+        case let .image(_, rect): rect
         }
     }
 
     func paint(_ ctx: CGContext) {
         switch self {
         case let .stroke(line): line.paint(ctx)
+        case let .image(image, rect):
+            ctx.saveGState()
+            ctx.translateBy(x: rect.minX, y: rect.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
+            ctx.restoreGState()
         case let .fill(path, color):
             ctx.setFillColor(color)
             ctx.addPath(path)
@@ -138,10 +146,15 @@ enum Mark {
     /// Separate connected components after compositing so an eraser can
     /// reopen a boundary and a later stroke can split a previous fill.
     static func bucket(at point: CGPoint, color: CGColor, marks: [Mark], visible: CGRect) -> Mark? {
+        if case let .image(_, rect) = marks.first, rect.contains(point) {
+            return pixelBucket(at: point, color: color, marks: marks, rect: rect)
+        }
         let shapes = marks.map { mark -> (path: CGPath, color: CGColor) in
             switch mark {
             case let .stroke(line): (line.outline(enclosing: point), line.color)
             case let .fill(path, ink): (path, ink)
+            // Fills outside an imported drawing stop at its edges.
+            case let .image(_, rect): (CGPath(rect: rect, transform: nil), .clear)
             }
         }
         let white = CGColor(gray: 1, alpha: 1)
@@ -155,15 +168,15 @@ enum Mark {
         while index < shapes.count {
             let adding = shapes[index].color == target
             let group = CGMutablePath()
-            if case .fill = marks[index] {
-                group.addPath(shapes[index].path)
-                index += 1
-            } else {
+            if case .stroke = marks[index] {
                 while index < shapes.count, case .stroke = marks[index],
                       (shapes[index].color == target) == adding {
                     group.addPath(shapes[index].path)
                     index += 1
                 }
+            } else {
+                group.addPath(shapes[index].path)
+                index += 1
             }
             area = adding ? area.union(group) : area.subtracting(group)
         }

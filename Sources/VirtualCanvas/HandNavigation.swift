@@ -127,13 +127,16 @@ struct HandNavigation {
     private var spreadStart: Sample?
     private var lastSweep = -Double.infinity
     private var lastPinch: Sample?
+    private var closedPinch: Sample?
     private var pointOrigin: Point?
     private var anchor = Point.zero
     private var span = 0.0
     private(set) var mode: Mode?
     private(set) var pointer: Point?
 
-    mutating func update(_ poses: [HandPose], at time: Double, map: DeskMap, view: Viewport) -> Viewport {
+    mutating func update(_ poses: [HandPose], at time: Double, map: DeskMap, view: Viewport,
+                         layout: CanvasLayout = CanvasLayout(), panSensitivity: Double = 1,
+                         zoomSensitivity: Double = 1) -> Viewport {
         func project(_ point: Point) -> Point? {
             map.project(point).flatMap(ToolStrip.canvas)
         }
@@ -148,6 +151,8 @@ struct HandNavigation {
                 return nil
             }
             let zooming = thumb != nil && !pose.tucked
+            // Classify gestures in fixed page units. Opening the sidebar
+            // changes the screen aspect ratio, not the motion on the desk.
             return Sample(index: index * Motion.paper, thumb: thumb.map { $0 * Motion.paper },
                           time: time, outline: pose.outline, mode: zooming ? .zoom : .pan)
         }
@@ -165,7 +170,7 @@ struct HandNavigation {
         if mode != .zoom, let thumb = sample.thumb, sample.outline {
             if let start = spreadStart, let last, time > last.time,
                time - last.time < 0.14, time - start.time < 0.22 {
-                if max(abs(sample.index.x - start.index.x), abs(sample.index.x - last.index.x)) > 28 {
+                if max(abs(sample.index.x - start.index.x), abs(sample.index.x - last.index.x)) > 24 {
                     lastSweep = time
                     spreadStart = sample
                 } else if time - lastSweep > 0.16 {
@@ -188,6 +193,16 @@ struct HandNavigation {
         } else {
             spreadStart = nil
         }
+        // A lifting index retreats down the frame. Its shadow can still
+        // look attached for a few frames as the thumb opens in the air.
+        // Keep the closed pivot during that retreat, but let a planted
+        // index reverse direction immediately.
+        if mode == .zoom, sample.outline, let closed = closedPinch,
+           time > closed.time, time - closed.time < 0.20,
+           sample.index.y - closed.index.y > 28, sample.span > span,
+           sample.mode == .zoom, abs(sample.index.x - closed.index.x) < 45 {
+            return view
+        }
         previous = sample
         // A closed pinch can look like a lone index. Keep the same pivot
         // through a brief occlusion. Let a sustained point or a sweep
@@ -196,7 +211,7 @@ struct HandNavigation {
            time > last.time, time-last.time < 0.14,
            time-pinch.time < (pinch.merged ? 0.42 : 0.28),
            (sample.index-last.index).length < 165, pinch.outline == sample.outline {
-            if sample.mode == .zoom { return zoom(sample, view: view) }
+            if sample.mode == .zoom { return zoom(sample, view: view, sensitivity: zoomSensitivity) }
             if pointOrigin == nil || time-last.time > 0.06 || (last.thumb == nil) != (sample.thumb == nil) {
                 pointOrigin = sample.index
             }
@@ -218,10 +233,11 @@ struct HandNavigation {
                           !pinch.merged, axis.length < 270 else { return view }
                     let remaining = (thumb - sample.index).length
                     guard remaining < axis.length else { return view }
-                    return applySpan(min(span, Sample.outlineSpan(remaining)), outline: true, view: view)
+                    return applySpan(min(span, Sample.outlineSpan(remaining)), outline: true,
+                                     view: view, sensitivity: zoomSensitivity)
                 }
                 guard sample.span < pinch.span * 1.35 else { return view }
-                return zoom(sample, view: view)
+                return zoom(sample, view: view, sensitivity: zoomSensitivity)
             }
         }
         // Confirm each new gesture twice. Re-anchor after a hand switch,
@@ -236,11 +252,12 @@ struct HandNavigation {
         }
         if mode != sample.mode {
             lastPinch = nil
+            closedPinch = nil
             let start = spreadStart.flatMap { $0.time < time ? $0 : nil } ?? last
             anchor = sample.mode == .zoom ? start.midpoint : last.index
             span = start.span
             mode = sample.mode
-            pointer = anchor
+            pointer = layout.screen(anchor / Motion.paper)
             // At the start of a sideways drag both fingers may be visible.
             // Keep the original span until separation beats sideways drift.
             if sample.outline, sample.mode == .zoom,
@@ -255,25 +272,33 @@ struct HandNavigation {
             guard delta.length > 3 else { return view }
             let movement = delta * min(0.92, 0.36 + delta.length / 65)
             anchor += movement
-            pointer = anchor
-            return view.panned(by: movement)
+            pointer = layout.screen(anchor / Motion.paper)
+            // Keep the pointer on the finger regardless of pan sensitivity.
+            return view.panned(by: movement * (layout.size / Motion.paper) * panSensitivity)
         case .zoom:
-            return zoom(sample, view: view)
+            return zoom(sample, view: view, sensitivity: zoomSensitivity)
         }
     }
 
-    private mutating func zoom(_ sample: Sample, view: Viewport) -> Viewport {
+    private mutating func zoom(_ sample: Sample, view: Viewport, sensitivity: Double) -> Viewport {
         if sample.mode == .zoom { pointOrigin = nil }
+        if sample.outline, sample.span == Sample.outlineSpan(0) {
+            if sample.index.y <= (closedPinch?.index.y ?? .infinity) {
+                closedPinch = sample
+            }
+        } else {
+            closedPinch = nil
+        }
         lastPinch = sample
-        return applySpan(sample.span, outline: sample.outline, view: view)
+        return applySpan(sample.span, outline: sample.outline, view: view, sensitivity: sensitivity)
     }
 
-    private mutating func applySpan(_ measured: Double, outline: Bool, view: Viewport) -> Viewport {
+    private mutating func applySpan(_ measured: Double, outline: Bool, view: Viewport, sensitivity: Double) -> Viewport {
         // Keep the original midpoint fixed, even if the hand drifts.
-        guard abs(measured - span) > max(3, span * 0.03) else { return view }
+        guard let pointer, abs(measured - span) > max(3, span * 0.03) else { return view }
         let weight = outline ? 0.75 : 0.65
         let next = span + weight * (measured - span)
         defer { span = next }
-        return view.pinched(by: next / span, at: anchor)
+        return view.pinched(by: next / span, at: pointer, sensitivity: sensitivity)
     }
 }

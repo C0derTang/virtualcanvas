@@ -39,6 +39,7 @@ import PenCore
     @Published var pressed = false
     @Published private(set) var palette: PaletteItem?
     private var strip = ToolStrip()
+    private var pickerContact: PickerPart?
     @Published var gesturesEnabled = true {
         didSet {
             camera.setGestures(gesturesEnabled)
@@ -58,6 +59,13 @@ import PenCore
     @Published var frameAge: Double?
     @Published var smoothing = Motion.defaultSmoothing
     @Published var lead = 16.0
+    private let defaults: UserDefaults
+    @Published var panSensitivity: Double {
+        didSet { defaults.set(panSensitivity, forKey: "panSensitivity") }
+    }
+    @Published var zoomSensitivity: Double {
+        didSet { defaults.set(zoomSensitivity, forKey: "zoomSensitivity") }
+    }
     private var generation = 0
     private var map = DeskMap(DeskMap.standard)!
     private var motion = Motion()
@@ -67,6 +75,12 @@ import PenCore
     private var intervalStart = 0.0
     private var lastReceived = 0.0
     var setup: Bool { stage != .idle && stage != .live }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        panSensitivity = defaults.object(forKey: "panSensitivity") as? Double ?? 1
+        zoomSensitivity = defaults.object(forKey: "zoomSensitivity") as? Double ?? 1
+    }
 
     func setActive(_ active: Bool) {
         activeWindow = active
@@ -390,7 +404,7 @@ import PenCore
               CACurrentMediaTime() - received < 0.12 else { return }
         // A hand gripping the pen cannot take over a stroke, even if the
         // asynchronous pose estimate arrives just after the pen lifts.
-        guard !pressed, received - lastInk > 0.10, !paper.mouseDown else {
+        guard !pressed, received - lastInk > 0.10, !paper.mouseDown, !paper.pickerOpen else {
             endNavigation()
             return
         }
@@ -410,7 +424,9 @@ import PenCore
                 return
             }
         }
-        let next = navigation.update(visible, at: received, map: map, view: paper.viewport)
+        let next = navigation.update(visible, at: received, map: map, view: paper.viewport,
+                                     layout: paper.layout, panSensitivity: panSensitivity,
+                                     zoomSensitivity: zoomSensitivity)
         guard let mode = navigation.mode else {
             if gesture != nil, received - lastGesture > 0.10 { endNavigation() }
             return
@@ -426,6 +442,8 @@ import PenCore
 
     private func resetTracking() {
         strip = ToolStrip()
+        pickerContact = nil
+        if paper.pickerCursor != nil { paper.pickerCursor = nil }
         if palette != nil { palette = nil }
         pendingEntry = nil
         motion = Motion()
@@ -438,6 +456,34 @@ import PenCore
         paper.hover(nil)
         paper.lift(.camera)
     }
+
+    // A contact owns one control until lift. Even dismissing the picker
+    // must not let the same contact make a mark on the exposed canvas.
+    private func routePicker(_ mapped: Point, down: Bool, touchdown: Bool) -> Bool {
+        if !down { pickerContact = nil }
+        guard pickerContact != nil || (paper.pickerOpen && palette == nil && (!down || touchdown)) else {
+            if paper.pickerCursor != nil { paper.pickerCursor = nil }
+            return false
+        }
+        guard let unit = ToolStrip.canvas(mapped), paper.pickerOpen else { return true }
+        paper.pickerCursor = unit.cg
+        guard down else { return true }
+        let size = paper.view?.bounds.size ?? Viewport.page.size
+        let p = unit * Point(size.width, size.height)
+        if touchdown {
+            let hit = paper.pickerFrames.first { $0.key != .panel && $0.value.contains(p.cg) }?.key
+            let inside = paper.pickerFrames[.panel]?.contains(p.cg) ?? true
+            pickerContact = hit ?? (inside ? .panel : .done)
+        }
+        guard let part = pickerContact else { return true }
+        if (part == .hue || part == .spectrum), let rect = paper.pickerFrames[part], !rect.isEmpty {
+            paper.pick(part, at: (p - Point(rect.minX, rect.minY)) / Point(rect.width, rect.height))
+        } else if touchdown {
+            paper.pick(part)
+        }
+        return true
+    }
+
     func receive(_ frame: CameraFrame) {
         lastReceived = frame.received
         if stage == .touch || stage == .lift { capturePair(frame) }
@@ -532,6 +578,12 @@ import PenCore
             if palette != target { palette = target }
             if touchdown, let target { paper.select(target) }
         }
+        if routePicker(touchdown ? (first ?? mapped) : mapped, down: down, touchdown: touchdown) {
+            paper.lift(.camera)
+            paper.hover(nil)
+            motion = Motion()
+            return
+        }
         let grazing = strip.grazesEdge(mapped, time: frame.time, down: down, first: first)
         guard palette == nil, !grazing, let canvas = ToolStrip.canvas(mapped) else {
             paper.lift(.camera)
@@ -539,9 +591,10 @@ import PenCore
             motion = Motion()
             return
         }
+        let layout = paper.layout
         for point in initial {
             if let projected = map.project(point).flatMap(ToolStrip.canvas) {
-                paper.plot(projected * Motion.paper, from: .camera)
+                paper.plot(layout.screen(projected), from: .camera)
             } else {
                 paper.lift(.camera)
             }
@@ -551,7 +604,8 @@ import PenCore
         let band = down ? frame.live?.band.flatMap(map.project).flatMap(ToolStrip.canvas) : nil
         motion.push(canvas, time: frame.time, continuous: reading.continuous && (!down || wasDown),
                     lead: lead / 1000, smoothing: smoothing, band: band, shade: shade)
-        paper.hover(motion.preview)
-        if down, let p = motion.ink { paper.plot(p, from: .camera, refined: motion.refined) }
+        func screen(_ point: Point) -> Point { layout.screen(point / Motion.paper) }
+        paper.hover(motion.preview.map(screen))
+        if down, let p = motion.ink { paper.plot(screen(p), from: .camera, refined: motion.refined.map(screen)) }
     }
 }

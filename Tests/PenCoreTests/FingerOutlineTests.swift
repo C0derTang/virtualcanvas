@@ -9,16 +9,16 @@ final class FingerOutlineTests: XCTestCase {
     // the pen and the hand to check the thumb is on the outside in either grip.
     private func image(_ pose: Pose, mirrored: Bool = false, shift: Int = 0,
                        palm: Bool = false, tipY: Int = 70, touching: Bool = true,
-                       shallowShadow: Bool = false) -> FingerOutline {
+                       shallowShadow: Bool = false, redFabric: Bool = false) -> FingerOutline {
         let stride = 320 * 4 + 32
         var bytes = [UInt8](repeating: 205, count: stride * 240)
         // A dark red area below the desk must not become a second tip.
         for y in 224..<240 {
-            for x in 0..<320 {
-                let i = y * stride + x * 4
-                bytes[i] = 8
-                bytes[i+1] = 10
-                bytes[i+2] = 36
+            for x in (redFabric ? 70 : 0)..<320 {
+                let i = y * stride + (mirrored ? 319-x : x) * 4
+                bytes[i] = redFabric && y < 228 ? 62 : 8
+                bytes[i+1] = redFabric && y < 228 ? 68 : 10
+                bytes[i+2] = redFabric ? 97 : 36
             }
         }
         // Lifting the finger separates its shadow from the fingertip.
@@ -64,6 +64,23 @@ final class FingerOutlineTests: XCTestCase {
         }
         return bytes.withUnsafeBufferPointer {
             FingerOutline(width: 320, height: 240, stride: stride, pixels: $0.baseAddress!)
+        }
+    }
+
+    func testRedFabricBelowDeskCannotCancelPanOrReplaceThumb() throws {
+        for mirrored in [false, true] {
+            let pen = Point(mirrored ? 0.30 : 0.70, 0.45)
+            for pose in [Pose.point, .tucked] {
+                let frame = image(pose, mirrored: mirrored, tipY: 111, redFabric: true)
+                let hand = try XCTUnwrap(frame.pose(near: pen, continuing: false))
+                XCTAssertTrue(hand.touching)
+                if pose == .point {
+                    XCTAssertNil(hand.thumb)
+                } else {
+                    let thumb = try XCTUnwrap(hand.thumb)
+                    XCTAssertEqual(abs(thumb.x - hand.index.x), 12.0/320, accuracy: 0.001)
+                }
+            }
         }
     }
 
@@ -201,6 +218,47 @@ final class FingerOutlineTests: XCTestCase {
         XCTAssertGreaterThan(view.offset.x, 190)
     }
 
+    func testTuckedGripDuringLeftDragStaysInPan() throws {
+        let map = try XCTUnwrap(DeskMap(DeskMap.standard))
+        // Desk View 5EEFE at 13.57 s. The contour alternates between
+        // the thumb and the palm as the pencil rotates during a drag.
+        let samples = [(174,112,0,70), (172,111,-1,70), (167,112,-6,96),
+                       (161,112,-4,64), (153,112,-6,98), (148,113,-5,62)]
+        for stride in [1, 2] {
+            var nav = HandNavigation()
+            var view = Viewport()
+            for (i, p) in samples.enumerated() where i % stride == 0 {
+                let index = Point(Double(p.0)/320, Double(p.1)/240)
+                let thumb = index + Point(Double(p.2)/320, Double(p.3)/240)
+                let pose = HandPose(index: index, thumb: thumb, outline: true, tucked: true)
+                view = nav.update([pose], at: Double(i)/30, map: map, view: view)
+                XCTAssertEqual(view.scale, 1)
+            }
+            XCTAssertLessThan(view.offset.x, -60)
+        }
+    }
+
+    func testWindowShapePreservesPinchGainAndScreenPivot() throws {
+        let map = try XCTUnwrap(DeskMap(DeskMap.standard))
+        let index = Point(0.52, 0.4)
+        let thumb = Point(0.42, 0.58)
+        let center = try XCTUnwrap(map.project((index + thumb)/2).flatMap(ToolStrip.canvas))
+        func spread(_ layout: CanvasLayout) -> Double {
+            var nav = HandNavigation()
+            var view = Viewport()
+            for (i, dy) in [0.0, 0.08, 0.16].enumerated() {
+                let pose = HandPose(index: index, thumb: thumb + Point(0, dy), outline: true)
+                view = nav.update([pose], at: Double(i)/30, map: map, view: view, layout: layout)
+            }
+            let pivot = layout.screen(center)
+            XCTAssertLessThan((view.screen(pivot) - pivot).length, 0.001)
+            XCTAssertGreaterThan(view.scale, 1.1)
+            return view.scale
+        }
+        XCTAssertEqual(spread(CanvasLayout()), spread(CanvasLayout(CGSize(width: 815, height: 682))),
+                       accuracy: 0.0001)
+    }
+
     func testSlowPanSurvivesThumbBecomingVisible() throws {
         let map = try XCTUnwrap(DeskMap(DeskMap.standard))
         var nav = HandNavigation()
@@ -294,6 +352,35 @@ final class FingerOutlineTests: XCTestCase {
         XCTAssertEqual(hand.index.y, 175.0/240, accuracy: 0.001)
         XCTAssertNil(hand.thumb)
         XCTAssertNil(tracker.track(pen: pen, time: 1.3) { cropped })
+    }
+
+    func testOpeningThumbDuringPinchLiftDoesNotReverseZoom() throws {
+        let map = try XCTUnwrap(DeskMap(DeskMap.standard))
+        var nav = HandNavigation()
+        var view = Viewport()
+        // Desk View 5EEFE, 26.54–26.90 s. The finger retreats before
+        // its shadow separates and the thumb opens for the next pinch.
+        func step(_ frame: Int, _ y: Double, _ dx: Double, _ dy: Double) {
+            let index = Point(0.5, y/240)
+            let thumb = index + Point(dx/320, dy/240)
+            let pose = HandPose(index: index, thumb: thumb, outline: true)
+            view = nav.update([pose], at: Double(frame)/30, map: map, view: view)
+        }
+        step(0, 80, -35, 90)
+        step(1, 90, -26, 66)
+        step(2, 98, -16, 34)
+        step(3, 100, -12, 24)
+        step(4, 100, -11, 22)
+        XCTAssertLessThan(view.scale, 0.8)
+        let closed = view
+        step(5, 105, -11, 22)
+        step(6, 111, -12, 28)
+        step(7, 114, -18, 44)
+        step(8, 112, -25, 64)
+        XCTAssertEqual(view, closed)
+        // A real reversal with the index still planted should respond.
+        step(9, 98, -31, 80)
+        XCTAssertGreaterThan(view.scale, closed.scale)
     }
 
     func testLiftingClosedPinchDoesNotDragCanvas() throws {

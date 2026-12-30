@@ -1,8 +1,33 @@
 import CoreGraphics
 import PenCore
 
-/// Ink stays in world coordinates. Input and the cursor use a fixed-size
-/// viewport, irrespective of the window size or how far the user has panned.
+/// Extend the visible area past the original page to fill the window.
+/// Keep equal scales on both axes, with the origin page centered.
+struct CanvasLayout {
+    let scale: Double
+    let size: Point
+    var origin: Point { (Motion.paper - size) / 2 }
+    var rect: CGRect {
+        CGRect(x: origin.x, y: origin.y, width: size.x, height: size.y)
+    }
+
+    init(_ bounds: CGSize = Viewport.page.size) {
+        guard bounds.width > 0, bounds.height > 0 else {
+            scale = 1
+            size = Motion.paper
+            return
+        }
+        scale = min(bounds.width / Motion.paper.x, bounds.height / Motion.paper.y)
+        size = Point(bounds.width, bounds.height) / scale
+    }
+
+    func screen(_ unit: Point) -> Point { origin + unit * size }
+    var transform: CGAffineTransform {
+        CGAffineTransform(scaleX: scale, y: scale).translatedBy(x: -origin.x, y: -origin.y)
+    }
+}
+
+
 struct Viewport: Equatable {
     static let maximumScale = 32.0
     static let minimumScale = 1 / maximumScale
@@ -35,12 +60,13 @@ struct Viewport: Equatable {
     /// same amount of magnification per spread instead of compounding it.
     /// Mirror this below 50%. Applying the inverse motion retraces the
     /// same curve even when a gesture crosses one of the boundaries.
-    func pinched(by factor: Double, at anchor: Point) -> Self {
+    func pinched(by factor: Double, at anchor: Point, sensitivity: Double = 1) -> Self {
         guard factor.isFinite, factor > 0, factor != 1 else { return self }
         let boundary = log(2.0)
         let magnitude = max(scale, 1 / scale)
         let distance = magnitude <= 2 ? log(magnitude) : boundary + (magnitude / 2 - 1)
-        let target = (scale < 1 ? -distance : distance) + log(factor)
+        // Scale the logarithmic change so opposite pinches still cancel.
+        let target = (scale < 1 ? -distance : distance) + log(factor) * sensitivity
         let magnification = abs(target) <= boundary
             ? exp(abs(target)) : 2 * (1 + abs(target) - boundary)
         let next = target < 0 ? 1 / magnification : magnification

@@ -135,9 +135,9 @@ final class DrawingToolTests: XCTestCase {
         let now = CACurrentMediaTime()
         var time = 0.0
         let map = try XCTUnwrap(DeskMap(DeskMap.standard))
-        func tip(_ index: Int) -> Point {
-            let y = (Double(index) + 0.5) / Double(PaletteItem.items.count)
-            return map.cameraPoint(Point(ToolStrip.fraction/2, y))!
+        func tip(_ index: Int, x: Double = 0.75) -> Point {
+            let y = (Double(index) + 0.5) / Double(PaletteItem.rows.count)
+            return map.cameraPoint(Point(ToolStrip.fraction * x, y))!
         }
         func frame(_ point: Point, down: Bool, initial: [Point] = []) {
             time += 1.0/30
@@ -159,9 +159,17 @@ final class DrawingToolTests: XCTestCase {
         frame(tip(2), down: false)
         frame(canvas, down: true, initial: [tip(2)])
         XCTAssertEqual(session.paper.tool, .fill, "Use the restored first contact")
-        frame(tip(6), down: false)
-        frame(tip(6), down: true)
-        XCTAssertEqual(session.paper.color, 2)
+        let swatches = [["White", "Black"], ["Red", "Blue"], ["Orange", "Indigo"],
+                        ["Yellow", "Violet"], ["Green", "Teal"]]
+        for (row, pair) in swatches.enumerated() {
+            for (column, name) in pair.enumerated() {
+                let target = tip(row + 5, x: column == 0 ? 0.25 : 0.75)
+                frame(target, down: false)
+                frame(target, down: true)
+                XCTAssertEqual(session.paper.title(for: .color(session.paper.color)), name)
+                XCTAssertEqual(session.paper.tool, .fill)
+            }
+        }
         XCTAssertEqual(session.paper.tool, .fill)
         XCTAssertFalse(session.paper.canUndo)
         frame(tip(0), down: false)
@@ -235,6 +243,20 @@ final class DrawingToolTests: XCTestCase {
         }
     }
 
+    func testRecordedToolAndColorTapsStillHitTheirTargets() throws {
+        // First pressed frames from 44ECE at 1920 × 1440.
+        let taps: [(Point, PaletteItem)] = [
+            (Point(202,294), .tool(.pen)), (Point(229,788), .color(1)),
+            (Point(236,477), .tool(.fill)), (Point(241,689), .color(0)),
+            (Point(290,399), .tool(.brush))
+        ]
+        let map = try XCTUnwrap(DeskMap(DeskMap.standard))
+        for (pixel, expected) in taps {
+            let point = try XCTUnwrap(map.project(pixel / Point(1920,1440)))
+            XCTAssertEqual(ToolStrip.item(at: point), expected)
+        }
+    }
+
     func testStripMatchesCameraPreviewAndCanvasEdges() throws {
         let map = try XCTUnwrap(DeskMap([Point(0.1,0.2), Point(0.8,0.1), Point(0.95,0.9), Point(0.05,0.8)]))
         for y in [0.0, 0.5, 1.0] {
@@ -245,7 +267,8 @@ final class DrawingToolTests: XCTestCase {
             XCTAssertEqual(ToolStrip.canvas(Point(1,y)), Point(1,y))
         }
         XCTAssertEqual(ToolStrip.item(at: Point(0,0)), .tool(.pen))
-        XCTAssertEqual(ToolStrip.item(at: Point(0,1)), .color(4))
+        XCTAssertEqual(ToolStrip.item(at: Point(0,1)), .picker)
+        XCTAssertEqual(ToolStrip.item(at: Point(ToolStrip.fraction * 0.99,1)), .clear)
         XCTAssertNil(ToolStrip.canvas(Point(0,0.5)))
     }
 

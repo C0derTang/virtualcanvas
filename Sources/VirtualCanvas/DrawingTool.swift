@@ -16,18 +16,40 @@ enum DrawingTool: String, CaseIterable {
 enum PaletteItem: Equatable {
     case tool(DrawingTool)
     case color(Int)
+    case picker, undo, redo, clear
 
     static let colors = [
-        (name: "Black", hex: "22252B"), (name: "Blue", hex: "415CE7"),
-        (name: "Teal", hex: "008472"), (name: "Orange", hex: "EC5737"),
-        (name: "Purple", hex: "A245B3")
+        (name: "Black", hex: "22252B"), (name: "Blue", hex: "296CF0"),
+        (name: "Green", hex: "20AA4B"), (name: "Orange", hex: "FF832B"),
+        (name: "White", hex: "FFFFFF"), (name: "Red", hex: "ED3441"),
+        (name: "Yellow", hex: "FFDC43"), (name: "Indigo", hex: "4525A8"),
+        (name: "Violet", hex: "AA49E6"), (name: "Teal", hex: "008472")
     ]
-    static let items = DrawingTool.allCases.map(Self.tool) + colors.indices.map(Self.color)
+    static let customSlot = colors.count - 1
+    static let presets = [0, 5, 3, 6, 2, 1, 7, 8, 4, customSlot].map { colors[$0] } + [
+        (name: "Rose", hex: "ED557B"), (name: "Gray", hex: "83899B"),
+        (name: "Sky", hex: "86CFFF"), (name: "Mint", hex: "65D9B7"),
+        (name: "Peach", hex: "FFB883"), (name: "Lavender", hex: "C4AEFA")
+    ]
+
+    // The view and camera share these rows. Read the rainbow down
+    // the left column, then down the right, below white and black.
+    static let rows: [[Self]] = DrawingTool.allCases.map { [.tool($0)] } + [
+        [.undo, .redo],
+        [.color(4), .color(0)], [.color(5), .color(1)],
+        [.color(3), .color(7)], [.color(6), .color(8)],
+        [.color(2), .color(customSlot)],
+        [.picker, .clear]
+    ]
 
     var title: String {
         switch self {
         case let .tool(tool): tool.rawValue
         case let .color(index): Self.colors[index].name
+        case .picker: "Color picker"
+        case .undo: "Undo"
+        case .redo: "Redo"
+        case .clear: "Clear canvas (undoable)"
         }
     }
 }
@@ -37,12 +59,12 @@ enum PaletteItem: Equatable {
 struct ToolStrip {
     static let width = 100.0
     static let fraction = width / (Motion.paper.x + width)
-    static let aspectRatio = (Motion.paper.x + width) / Motion.paper.y
 
     static func item(at point: Point) -> PaletteItem? {
         guard point.onPage, point.x < fraction else { return nil }
-        let count = PaletteItem.items.count
-        return PaletteItem.items[min(Int(point.y * Double(count)), count - 1)]
+        let rows = PaletteItem.rows
+        let row = rows[min(Int(point.y * Double(rows.count)), rows.count - 1)]
+        return row[min(Int(point.x / fraction * Double(row.count)), row.count - 1)]
     }
 
     static func canvas(_ point: Point) -> Point? {

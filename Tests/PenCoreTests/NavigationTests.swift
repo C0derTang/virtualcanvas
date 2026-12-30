@@ -7,6 +7,48 @@ import QuartzCore
 final class NavigationTests: XCTestCase {
     private let map = DeskMap(DeskMap.standard)!
 
+    @MainActor func testGestureSensitivityIsIndependentAndPersistsAcrossSessions() throws {
+        let suite = "NavigationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = Session(defaults: defaults)
+        session.stage = .live
+        XCTAssertEqual(session.panSensitivity, 1)
+        XCTAssertEqual(session.zoomSensitivity, 1)
+
+        var time = CACurrentMediaTime()
+        func gesture(_ poses: [HandPose]) -> Viewport {
+            session.paper.navigate(to: Viewport())
+            for pose in poses + [HandPose(index: Point(0.5, 0.5), touching: false)] {
+                time += 1.0 / 30
+                session.receiveHands([pose], received: time)
+            }
+            return session.paper.viewport
+        }
+
+        let pan = [0.40, 0.45, 0.50].map { HandPose(index: Point($0, 0.5), outline: true) }
+        let spread = [0.6, 0.66, 0.72].map {
+            HandPose(index: Point(0.5, 0.4), thumb: Point(0.45, $0), outline: true)
+        }
+        let drag = gesture(pan)
+        let zoom = gesture(spread)
+        XCTAssertGreaterThan(drag.offset.x, 0)
+        XCTAssertGreaterThan(zoom.scale, 1)
+        session.panSensitivity = 0.25
+        XCTAssertEqual(gesture(pan).offset, drag.offset / 4)
+        XCTAssertEqual(gesture(spread), zoom)
+        session.zoomSensitivity = 2
+        let faster = gesture(spread)
+        XCTAssertEqual(faster.scale, zoom.scale * zoom.scale, accuracy: 1e-8)
+        let pivot = zoom.offset / (1 - zoom.scale)
+        XCTAssertLessThan((faster.screen(pivot) - pivot).length, 1e-7)
+        XCTAssertEqual(gesture(pan).offset, drag.offset / 4)
+
+        let reopened = Session(defaults: defaults)
+        XCTAssertEqual(reopened.panSensitivity, 0.25)
+        XCTAssertEqual(reopened.zoomSensitivity, 2)
+    }
+
     func testRepeatedCameraSpreadsKeepMovingAndPinchesRetraceThem() {
         let anchor = Point(312, 166)
         let original = Viewport(offset: Point(60, -120))

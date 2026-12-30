@@ -180,10 +180,21 @@ struct FingerOutline {
         // without crossing it. Keep weak turns as motion cues only.
         var outside = 1
         var tipDepth = 0
+        let reference = Int(green[(y+12)*width + x])
+        let deskBottom = Int(DeskMap.standard[2].y * Double(height))
         for depth in stride(from: 12, through: min(height-y-4,120), by: 2) {
             guard let edge = (-85...12).first(where: { dx in
                 filled(dx,depth) && filled(dx+4,depth) && filled(dx+2,depth+3)
             }) else { continue }
+            // Red fabric below the desk can look like a second fingertip.
+            // Beyond the writing area require a visible pad above the edge.
+            // Skip the false edge without losing the index or a closer thumb.
+            if y+depth > deskBottom {
+                let pad = edge + 5
+                guard filled(pad, depth-6), filled(pad, depth) else { continue }
+                let value = Int(green[(y+depth)*width + x + side*pad])
+                guard value * 2 > reference, value * 2 < reference * 3 else { continue }
+            }
             if inner-edge >= 4 && edge < outside {
                 outside = edge
                 tipDepth = depth
@@ -198,7 +209,6 @@ struct FingerOutline {
                 guard outside > -85, tipDepth >= 70, y + tipDepth + 5 < height,
                       filled(pad, tipDepth - 5), filled(pad, tipDepth + 5) else { return nil }
                 let value = Int(green[(y+tipDepth)*width + x + side*pad])
-                let reference = Int(green[(y+12)*width + x])
                 guard value * 2 > reference, value * 2 < reference * 3 else { return nil }
             }
             let depth = tipDepth - 10
